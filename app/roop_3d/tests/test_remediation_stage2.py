@@ -279,6 +279,37 @@ def test_session_manager_retries_mixed_static_graph_without_cuda_graph(tmp_path,
     assert attempts == ["True", "False"]
 
 
+def test_session_manager_gpu_session_omits_cpu_ep_when_fallback_disabled(tmp_path, monkeypatch):
+    source = tmp_path / "hyperswap_1a_256.onnx"
+    onnx.save(graph(), source)
+    import roop_3d.core.ort_session as module
+    import roop_3d.models.native_libraries as native_libraries
+    monkeypatch.setattr(native_libraries, "register_native_libraries", lambda: ())
+    monkeypatch.setattr(ort, "get_available_providers", lambda: [module.TRT, module.CUDA, module.CPU])
+    monkeypatch.setattr(ort, "preload_dlls", lambda: None, raising=False)
+    seen = []
+
+    class Session:
+        def __init__(self, path, sess_options, providers):
+            provider_names = [p[0] if isinstance(p, tuple) else p for p in providers]
+            seen.append((sess_options.get_session_config_entry("session.disable_cpu_ep_fallback"), provider_names))
+            assert not (sess_options.get_session_config_entry("session.disable_cpu_ep_fallback") == "1"
+                        and module.CPU in provider_names)
+            self._providers = [provider_names[0]]
+
+        def get_providers(self):
+            return self._providers
+
+        def disable_fallback(self):
+            pass
+
+    monkeypatch.setattr(ort, "InferenceSession", Session)
+    result = SessionManager(cache_path=tmp_path / "cache", hardware_profile="12gb").create(
+        source, model_name=source.name, providers=(module.TRT, module.CUDA, module.CPU))
+    assert result.provider == module.TRT
+    assert seen == [("1", [module.TRT, module.CUDA])]
+
+
 def test_enhancer_exclusions_do_not_fragment_residual_operator_types():
     model = graph(codeformer=True)
     excluded = set(_trt_excluded_ops(model, "CodeFormer.fp16.onnx").split(","))
