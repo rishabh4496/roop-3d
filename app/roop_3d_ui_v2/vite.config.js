@@ -14,9 +14,9 @@ const port = process.env.PORT ? Number(process.env.PORT) : 5175
 const target = `http://127.0.0.1:${apiPort}`
 
 export default defineConfig({
-  // Served by roop_3d/server/api.py under /v2/ beside React UI 1.0 at "/". Routing is hash based, so only
-  // asset URLs need the prefix and Vite rewrites them from `base`.
-  base: '/v2/',
+  // The default UI: served by roop_3d/server/api.py at "/" (React UI 1.0 moved to /v1/). Routing is hash
+  // based, so the static files need no SPA fallback.
+  base: '/',
   plugins: [react()],
   resolve: {
     alias: { '@v1': V1 },

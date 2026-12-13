@@ -91,7 +91,7 @@ export function useCommands({ screens, screen, go, toggleTerminal }) {
     list.push(
       cmd('System', 'sys-purge', 'Free GPU memory (purge VRAM)', async () => { try { await post('/system/purge-vram', {}); notify('VRAM purged'); } catch (e) { notify(e.message, 'error'); } }, { disabled: p.processing ? 'a render is running' : '', keywords: ['vram', 'gpu', 'memory'] }),
       cmd('System', 'sys-rescan', 'Rescan the model folder', () => go('models'), { keywords: ['models', 'weights'] }),
-      cmd('System', 'sys-v1', 'Open React UI 1.0', () => { window.location.href = '/'; }, { keywords: ['classic', 'legacy', 'old'] }),
+      cmd('System', 'sys-v1', 'Open React UI 1.0', () => { window.location.href = '/v1/'; }, { keywords: ['classic', 'legacy', 'old'] }),
     );
 
     list.push(

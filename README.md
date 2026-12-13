@@ -23,10 +23,10 @@ for the real execution path, acceptance evidence, dependency gates and limitatio
 ## Open the app
 
 In Pinokio Home / Installed, choose **Roop 3D** (cube icon), then **Start Roop 3D**.
-The app's own sidebar changes to **Open Roop 3D 2.0** when health polling succeeds.
-That opens React UI 2.0 at `/v2/` (see `app/roop_3d_ui_v2/README.md`). The original
-workstation (UI 1.0) is still at `/` and is listed as **Open Roop 3D (UI 1.0)**.
-`start.js` builds both UIs.
+The app's own sidebar changes to **Open Roop 3D** when health polling succeeds.
+That opens React UI 2.0, the default UI, at `/` (see `app/roop_3d_ui_v2/README.md`). The original
+workstation (UI 1.0) is at `/v1/` and is listed as **Open Roop 3D (UI 1.0)**. Old `/v2/` links
+redirect to `/`. `start.js` builds both UIs.
 Use the app's Files / Ask AI workspace for subsequent stages: this checkout is
 `<PINOKIO_HOME>/api/roop-3d`, not the Roop Ultimate directory.
 
@@ -126,8 +126,8 @@ console.log(mesh.vertices.length, mesh.provenance);
 
 ### Single origin, aliases and telemetry
 
-The built workstation (`app/roop_3d_ui/dist`) is served by the same process, port and origin as
-the API, so the production UI needs no proxy or CORS. Any `/api/<path>` also resolves to
+Both built UIs (`app/roop_3d_ui_v2/dist` at `/`, `app/roop_3d_ui/dist` at `/v1/`) are served by the same
+process, port and origin as the API, so the production UI needs no proxy or CORS. Any `/api/<path>` also resolves to
 `/api/v1/<path>`. On loopback, a request whose `Origin` is not this service (`127.0.0.1` or
 `localhost` on the service port) gets HTTP 403 `ORIGIN_DENIED`; WebSockets are closed with 1008.
 

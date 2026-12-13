@@ -4,8 +4,8 @@ A new workstation for the Roop 3D engine. Its look and layout follow Roop Ultima
 the glass shell, the planet horizon, the dock, the command palette, the terminal dock and the boot
 sequence. Every control is wired to a real Roop 3D endpoint. Nothing in it is a mock-up.
 
-It is served by the same engine process as UI 1.0, at **`http://127.0.0.1:<port>/v2/`**.
-In Pinokio, use **Open Roop 3D 2.0**. UI 1.0 stays available at `/`.
+It is the default UI, served by the engine process at **`http://127.0.0.1:<port>/`**
+(old `/v2/` links redirect there). In Pinokio, use **Open Roop 3D**. UI 1.0 is at `/v1/`.
 
 ## Screens (dock, or Alt+1…7)
 
@@ -48,7 +48,7 @@ By hand:
 ```bash
 cd app/roop_3d_ui_v2
 npm ci
-npx vite build          # writes dist/, which the engine mounts at /v2/
+npx vite build          # writes dist/, which the engine mounts at /
 ```
 
 This UI reuses UI 1.0's tested logic modules (live preview, frame scrubbing, model catalogue, 3D head viewer)
