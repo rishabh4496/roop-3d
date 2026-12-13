@@ -122,24 +122,37 @@ class FaceTracker:
         self._small_gray: np.ndarray | None = None
         self._flow_frames: tuple[np.ndarray, np.ndarray, float] | None = None
 
-    def observe(self, image: np.ndarray, *, include203: bool = False) -> list[FaceObservation]:
+    def observe(self, image: np.ndarray, *, include203: bool = False,
+                include106: bool = True, include478: bool = True) -> list[FaceObservation]:
         image_bgr(image)
         detections, _ = self.detector.detect(image, self.threshold)
+        from roop_3d.media.face_analysis import agrees_with_106, five_point_plausible
+        img_h, img_w = image.shape[:2]
         observations = []
         for box, points in detections[:self.max_tracks]:
-            points106 = self.dense.infer106(image, box)
+            plausible, why = five_point_plausible(box, points)
+            if not plausible and why in ("face_too_small", "box_aspect", "vertical_order"):
+                continue
+            x1, y1, x2, y2 = (float(v) for v in box)
+            suspicious = min(x2 - x1, y2 - y1) < 64.0 or x1 <= 2.0 or y1 <= 2.0 or x2 >= img_w - 2.0 or y2 >= img_h - 2.0
+            points106 = self.dense.infer106(image, box) if (include106 or suspicious) else None
+            if points106 is not None and not agrees_with_106(box, points, points106)[0]:
+                continue
             embedding = self.recognizer.embed(image, points)
             tensor(embedding, (512,))
             if abs(float(np.linalg.norm(embedding)) - 1) > 1e-4:
                 raise DomainError("IDENTITY_EMBEDDING_INVALID", "Recognizer did not produce a unit embedding", 422)
+            if points106 is None:
+                points106 = np.zeros((106, 2), np.float32)
             points203 = self.dense.infer203(image, points106) if include203 else None
             observations.append(FaceObservation(box.astype(np.float32), points.astype(np.float32), points106,
                                                 embedding, geometric_pose(points), points203,
                                                 landmarks478=(self.dense.infer478(image, box)
-                                                    if hasattr(self.dense, 'infer478') else None)))
+                                                    if include478 and hasattr(self.dense, 'infer478') else None)))
         return observations
 
-    def process(self, image: np.ndarray, *, include203: bool = False) -> tuple[TrackedFace, ...]:
+    def process(self, image: np.ndarray, *, include203: bool = False,
+                include106: bool = True, include478: bool = True) -> tuple[TrackedFace, ...]:
         if self.released:
             raise DomainError("SESSION_RELEASED", "Tracker has been released", 409)
         image_bgr(image)
@@ -151,7 +164,7 @@ class FaceTracker:
         self.previous_thumbnail = thumb
         if self.policy is not None:
             self._update_flow_frames(image, cut)
-        return self.assign(self.observe(image, include203=include203))
+        return self.assign(self.observe(image, include203=include203, include106=include106, include478=include478))
 
     def mark_scene_cut(self) -> None:
         """Explicit shot boundary. Legacy: forget every track. Policy: park them for strict reacquisition."""
@@ -353,9 +366,16 @@ class FaceTracker:
         policy = self.policy
         if not rows or not candidates:
             return {}
+        from roop_3d.core.pose import as_pose3d
         similarity = np.array([[tp.appearance(track, observations[row].embedding) for track in candidates]
                                for row in rows])
-        gate = np.where(similarity >= policy.reacquire_cosine, similarity, -1.0)
+        gate = np.full_like(similarity, -1.0)
+        for local_row, row in enumerate(rows):
+            steep_profile = abs(as_pose3d(observations[row].pose).yaw) >= 55.0
+            floor = max(0.24, policy.continuity_cosine) if steep_profile else policy.reacquire_cosine
+            for col in range(len(candidates)):
+                if similarity[local_row, col] >= floor:
+                    gate[local_row, col] = similarity[local_row, col]
         accepted: dict[int, tp.TrackMemory] = {}
         for local_row, column in optimal_assignment(gate):
             row, track = rows[local_row], candidates[column]
@@ -430,10 +450,18 @@ class FaceTracker:
                     memory.uncertain_run = 0
             else:
                 memory.hold, memory.uncertain_run = policy.recovery_frames, memory.uncertain_run + 1
-            if allowed and similarity >= policy.strong_cosine and not ambiguous:
-                memory.gallery = tp.unit((1 - policy.gallery_rate) * memory.gallery + policy.gallery_rate * face.embedding)
-                if (len(memory.anchors) < policy.anchor_limit
-                        and max(float(np.dot(anchor, face.embedding)) for anchor in memory.anchors) < 0.85):
+            if allowed and not ambiguous:
+                if similarity >= policy.strong_cosine:
+                    memory.gallery = tp.unit((1 - policy.gallery_rate) * memory.gallery + policy.gallery_rate * face.embedding)
+                from roop_3d.core.pose import as_pose3d
+                pose3d = as_pose3d(face.pose)
+                turned_pose = abs(pose3d.yaw) >= 25.0 or abs(pose3d.pitch) >= 20.0
+                allow_anchor = similarity >= policy.strong_cosine or (
+                    similarity >= policy.match_cosine and turned_pose
+                    and (len(ids) <= 1 or self._discriminated(row, column, cosine))
+                )
+                if (allow_anchor and len(memory.anchors) < policy.anchor_limit
+                        and max(float(np.dot(anchor, face.embedding)) for anchor in memory.anchors) < 0.80):
                     memory.anchors.append(face.embedding.astype(np.float32))
             results[row] = (ids[column], state, score, allowed, reason, memory)
         matched_columns = {ids[column] for column in matches.values()}
@@ -489,6 +517,25 @@ class FaceTracker:
         self._mem = new_mem
         self._propagate_missed()
         return self._stabilize(output, self._mem)
+
+    def seed_tracks(self, seeds: list[tuple[int, np.ndarray, list[np.ndarray]]]) -> None:
+        """Pre-seed identity-lock track memories from a saved IdentityReport for seeked previews."""
+        if self.policy is None or not seeds:
+            return
+        self._mem.clear()
+        self._lost.clear()
+        max_id = -1
+        for track_id, centroid, anchors in seeds:
+            unit_centroid = tp.unit(np.asarray(centroid, np.float32))
+            anchor_list = [tp.unit(np.asarray(a, np.float32)) for a in anchors] or [unit_centroid]
+            dummy_obs = FaceObservation(
+                np.zeros(4, np.float32), np.zeros((5, 2), np.float32),
+                np.zeros((106, 2), np.float32), unit_centroid, (0.0, 0.0, 0.0))
+            memory = tp.TrackMemory(track_id, dummy_obs, unit_centroid, anchor_list,
+                                    np.zeros(4, np.float32), state=tp.TRACKED, hold=0)
+            self._mem[track_id] = memory
+            max_id = max(max_id, track_id)
+        self.next_id = max(self.next_id, max_id + 1)
 
     @property
     def active_ids(self) -> frozenset[int]:

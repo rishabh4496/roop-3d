@@ -85,6 +85,18 @@ def _trt_excluded_ops(model, name: str) -> str:
     return ",".join(sorted({"NonMaxSuppression", "GridSample"}))
 
 
+def cuda_graphs_enabled() -> bool:
+    """TensorRT CUDA graphs are opt-in (ROOP3D_CUDA_GRAPH=1).
+
+    With the multi-threaded async render pipeline, a captured graph on one thread makes other threads'
+    legacy-stream syncs fail (CUDA 906 "operation would make the legacy stream depend on a capturing
+    blocking stream"), the swapper then reports a failure and the process can die with an access
+    violation. The engine cache key still records ``cuda_graph`` from the graph shape, so toggling this
+    never rebuilds engines.
+    """
+    return os.environ.get("ROOP3D_CUDA_GRAPH", "").strip() == "1"
+
+
 def _is_cuda_graph_partition_error(error: BaseException) -> bool:
     message = str(error).casefold()
     return "cuda graph" in message and "assigned" in message and "tensorrt" in message
@@ -435,7 +447,7 @@ class SessionManager:
                    "trt_max_workspace_size": (1024 if self.hardware_profile == "6gb" else 2048) * 1024**2,
                    "trt_auxiliary_streams": 2,
                    "trt_force_sequential_engine_build": False,
-                   "trt_cuda_graph_enable": static,
+                   "trt_cuda_graph_enable": static and cuda_graphs_enabled(),
                    "trt_layer_norm_fp32_fallback": True,
                    "trt_op_types_to_exclude": excluded_ops}
         for key, profile in zip(("min", "opt", "max"), profiles):

@@ -372,8 +372,13 @@ class ReferencePipeline:
     def scan_angle_trajectories(self, video_path, track_ids: set[int], *, fps: float = 30.0,
                                 hdr_policy: str = "tonemap_sdr", min_cutoff: float = 0.15,
                                 beta: float = 0.04, derivative_cutoff: float = 1.0,
-                                on_frame=None) -> dict[int, tuple[Any, ...]]:
-        """Run Stage A/B/C over the video, then reset association state for deterministic render replay."""
+                                on_frame=None, window=None) -> dict[int, tuple[Any, ...]]:
+        """Run Stage A/B/C over the video, then reset association state for deterministic render replay.
+
+        ``window`` = ``(start, end)`` seconds (either may be None) scans only the frames a trimmed render will
+        swap. Trajectory indices stay absolute: frames before the window are empty, track-barrier entries.
+        ``on_frame`` receives the number of frames scanned so far (inside the window).
+        """
         if not self.prepared or self.tracker is None:
             raise DomainError("SESSION_NOT_PREPARED", "Prepare a session before scanning target angles", 409)
         if any(type(track_id) is not int or track_id < 0 for track_id in track_ids):
@@ -382,7 +387,7 @@ class ReferencePipeline:
                                            optical_flow_landmarks_3d)
         from roop_3d.faceset_loader import LandmarkEngine
         from roop_3d.identity.target_lock import BankEntry
-        from roop_3d.media.video_reader import VideoReader
+        from roop_3d.media.video_reader import VideoReader, windowed_frames
 
         detections: list[dict[int, AngleDetection]] = []
         barriers: list[set[int]] = []
@@ -394,9 +399,16 @@ class ReferencePipeline:
         landmark_engine = LandmarkEngine(root=Path(__file__).resolve().parents[3])
         has_landmarks68 = landmark_engine.has_68
         reader = VideoReader(video_path, hardware="auto", hdr_policy=hdr_policy)
-        frames = reader.frames()
+        window_start, window_end = window if window is not None else (None, None)
+        frames = windowed_frames(reader, window_start, window_end)
+        scanned = 0
         try:
-            for frame_index, decoded in enumerate(frames):
+            for decoded in frames:
+                frame_index = decoded.index
+                while len(detections) < frame_index:
+                    # Before the trim window: never rendered, so no observation and no continuity across it.
+                    detections.append({})
+                    barriers.append(set(track_ids))
                 if decoded.image is None:
                     detections.append({})
                     barriers.append(set(track_ids))
@@ -428,9 +440,18 @@ class ReferencePipeline:
                     pose = as_pose3d(face.pose).as_tuple()
                     landmarks68 = (landmark_engine.landmarks68(decoded.image, face.box)
                                    if has_landmarks68 else None)
-                    frame_detections[tracked.track_id] = AngleDetection(
-                        face.box, face.landmarks5, pose, face.embedding,
-                        landmarks68, face.landmarks106, tracked.confidence, frame_index)
+                    try:
+                        frame_detections[tracked.track_id] = AngleDetection(
+                            face.box, face.landmarks5, pose, face.embedding,
+                            landmarks68, face.landmarks106, tracked.confidence, frame_index)
+                    except ValueError:
+                        # A degenerate box / non-finite landmarks on one frame is a gap in this track,
+                        # handled like any unusable observation, not a reason to fail the whole render.
+                        frame_barriers.add(tracked.track_id)
+                        last_detection.pop(tracked.track_id, None)
+                        last_gray.pop(tracked.track_id, None)
+                        pending_gray.pop(tracked.track_id, None)
+                        continue
                 for track_id, current in frame_detections.items():
                     previous = last_detection.get(track_id)
                     missed = pending_gray.pop(track_id, [])
@@ -486,8 +507,9 @@ class ReferencePipeline:
                         pending_gray.pop(track_id, None)
                 detections.append(frame_detections)
                 barriers.append(frame_barriers)
+                scanned += 1
                 if on_frame is not None:
-                    on_frame(frame_index + 1)
+                    on_frame(scanned)
         finally:
             frames.close()
             self.tracker.reset_tracking()

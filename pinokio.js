@@ -12,6 +12,7 @@ module.exports = {
       const local = info.local("start.js")
       if (local && /^http:\/\/127\.0\.0\.1:\d+$/.test(local.url || "")) {
         return [{ default: true, icon: "fa-solid fa-cube", text: "Open Roop 3D", href: local.url },
+          { icon: "fa-solid fa-cubes", text: "Open Roop 3D (UI 1.0)", href: local.url + "/v1/" },
           { icon: "fa-solid fa-terminal", text: "Roop 3D terminal", href: "start.js" }]
       }
       return [{ default: true, icon: "fa-solid fa-terminal", text: "Starting Roop 3D", href: "start.js" }]

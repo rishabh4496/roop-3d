@@ -1,6 +1,6 @@
 """Production same-origin workstation serving with API-safe SPA fallback."""
 from pathlib import Path
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from starlette.exceptions import HTTPException
 from starlette.staticfiles import StaticFiles
 from roop_3d.audit.isolation import safe_path
@@ -59,10 +59,31 @@ def mount_workstation(app, root: Path) -> None:
         root / "app/react-ui/dist",
         Path(__file__).resolve().parents[2] / "roop_3d_ui/dist",
     ]
+    # React UI 2.0 (app/roop_3d_ui_v2) is the default UI at "/"; React UI 1.0 is built with base /v1/ and served
+    # there. 2.0 routes in the URL hash, so it needs no SPA fallback. Old /v2/ links redirect to "/". Routes are
+    # registered before the "/" mount: a catch-all mount shadows anything added after it.
+    v2_candidates = [root / "roop_3d_ui_v2/dist", root / "app/roop_3d_ui_v2/dist", Path(__file__).resolve().parents[2] / "roop_3d_ui_v2/dist"]
+    v2 = next((c for c in v2_candidates if c.is_dir() and (c / "index.html").is_file()), None)
     ui = next((c for c in candidates if c.is_dir() and (c / "index.html").is_file()), None)
     if ui is not None:
-        app.mount("/", WorkstationFiles(directory=str(ui), html=True), name="workstation")
+        @app.get("/v1", include_in_schema=False)
+        def ui_one():
+            return RedirectResponse("/v1/", status_code=308)
+
+        app.mount("/v1", WorkstationFiles(directory=str(ui), html=True), name="workstation_v1")
+    if v2 is not None:
+        def legacy_v2(path: str = ""):
+            # lstrip: "/v2//host" must not become a protocol-relative redirect to another host.
+            return RedirectResponse("/" + path.lstrip("/\\"), status_code=308)
+
+        app.add_api_route("/v2", legacy_v2, include_in_schema=False)
+        app.add_api_route("/v2/{path:path}", legacy_v2, include_in_schema=False)
+        app.mount("/", WorkstationFiles(directory=str(v2), html=True), name="workstation")
+    elif ui is not None:
+        @app.get("/", include_in_schema=False)
+        def default_ui():
+            return RedirectResponse("/v1/", status_code=307)
     else:
         @app.get("/", response_class=HTMLResponse)
         def build_required():
-            return '<!doctype html><html lang="en"><title>Roop 3D</title><h1>Roop 3D</h1><p>Build the workstation with npm ci and npm run build in app/roop_3d_ui.</p><a href="/api/v1/health">Service health</a></html>'
+            return '<!doctype html><html lang="en"><title>Roop 3D</title><h1>Roop 3D</h1><p>Build the workstation with npm ci and npx vite build in app/roop_3d_ui and app/roop_3d_ui_v2.</p><a href="/api/v1/health">Service health</a></html>'

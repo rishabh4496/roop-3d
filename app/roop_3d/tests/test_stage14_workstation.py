@@ -123,19 +123,51 @@ def test_trim_bounds_reach_real_timestamp_writer(tmp_path):
     assert manifest["trim"] == {"start": "2/25", "end": "6/25"}
 
 
-def test_production_root_spa_assets_and_api_404_are_separate(tmp_path):
+def _only_tmp_builds(monkeypatch, tmp_path):
+    """mount_workstation also looks next to its own module; keep the repo's real builds out of the test."""
+    import roop_3d.server.api as api_module
+    monkeypatch.setattr(api_module, "__file__", str(tmp_path / "isolated/roop_3d/server/api.py"))
+
+
+def test_production_root_spa_assets_and_api_404_are_separate(tmp_path, monkeypatch):
+    _only_tmp_builds(monkeypatch, tmp_path)
     dist = tmp_path / "roop_3d_ui/dist"
     (dist / "assets").mkdir(parents=True)
     (dist / "index.html").write_text('<!doctype html><title>Real workstation build</title>', encoding="utf-8")
     (dist / "assets/app.js").write_text("window.workstation=true", encoding="utf-8")
     app = create_app(Settings(), repo_root=tmp_path)
     with TestClient(app, base_url="http://127.0.0.1:8030") as client:
+        # Without a React UI 2.0 build, "/" sends the browser to UI 1.0 at /v1/.
+        assert client.get("/", follow_redirects=False).headers["location"] == "/v1/"
         assert "Real workstation build" in client.get("/").text
-        assert "Real workstation build" in client.get("/projects/library").text
-        assert client.get("/assets/app.js").status_code == 200
-        assert client.get("/assets/missing.js").status_code == 404
+        assert "Real workstation build" in client.get("/v1/projects/library").text
+        assert client.get("/v1/assets/app.js").status_code == 200
+        assert client.get("/v1/assets/missing.js").status_code == 404
         assert client.get("/api/v1/missing").status_code == 404
         assert client.get("/missing").status_code == 404
+        assert client.get("/api/v1/health").json()["application"] == "roop_3d"
+
+
+def test_react_ui_2_is_the_default_and_ui_1_moves_to_v1(tmp_path, monkeypatch):
+    _only_tmp_builds(monkeypatch, tmp_path)
+    for folder, title in (("roop_3d_ui", "UI one"), ("roop_3d_ui_v2", "UI two")):
+        dist = tmp_path / folder / "dist"
+        (dist / "assets").mkdir(parents=True)
+        (dist / "index.html").write_text(f"<!doctype html><title>{title}</title>", encoding="utf-8")
+        (dist / "assets/app.js").write_text(f"window.ui='{title}'", encoding="utf-8")
+    app = create_app(Settings(), repo_root=tmp_path)
+    with TestClient(app, base_url="http://127.0.0.1:8030") as client:
+        assert "UI two" in client.get("/").text
+        assert "UI two" in client.get("/assets/app.js").text
+        assert "UI one" in client.get("/v1/").text
+        assert client.get("/v1", follow_redirects=False).headers["location"] == "/v1/"
+        assert "UI one" in client.get("/v1/assets/app.js").text
+        assert "UI one" in client.get("/v1/workstation").text           # 1.0's path routes still fall back
+        assert client.get("/v2/", follow_redirects=False).headers["location"] == "/"
+        assert client.get("/v2/assets/app.js", follow_redirects=False).headers["location"] == "/assets/app.js"
+        assert client.get("/v2//evil.example", follow_redirects=False).headers["location"] == "/evil.example"
+        assert client.get("/api/v1/missing").status_code == 404
+        assert client.get("/missing.js").status_code == 404
         assert client.get("/api/v1/health").json()["application"] == "roop_3d"
 
 

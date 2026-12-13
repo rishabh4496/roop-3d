@@ -4,6 +4,7 @@ Inference is replaced by deterministic arrays here; these tests make no neural
 fidelity or GPU performance claims.
 """
 from dataclasses import replace
+import json
 from threading import Event
 from types import SimpleNamespace
 
@@ -157,6 +158,41 @@ def test_preview_seek_at_later_timestamp_without_budget_exceeded(tmp_path, monke
     assert 'seeked to playhead keyframe' in value['notes'][0]
 
 
+@pytest.mark.parametrize('face_count', [0, 1, 2])
+def test_current_frame_preview_only_swaps_an_unambiguous_face(tmp_path, monkeypatch, face_count):
+    app, payload = preview_fixture(tmp_path, monkeypatch)
+    request = payload['request']
+    image, result = arrays()
+    decoded = SimpleNamespace(image=image, frame_index=1500, timestamp_sec=60)
+
+    def read(path, *, frame_index):
+        assert path == request['target_path']
+        assert frame_index == 1500
+        return decoded
+
+    monkeypatch.setattr(app.state.media.frames, 'read', read)
+    monkeypatch.setattr(FixtureSession, 'set_frame_timestamp', lambda self, timestamp: None, raising=False)
+    monkeypatch.setattr(FixtureSession, 'track_frame',
+                        lambda self, image, **kwargs: SimpleNamespace(faces=result.observations * face_count),
+                        raising=False)
+    selector = {'target_path': request['target_path'], 'frame_index': 1500,
+                'single_face_source': request['face_mappings'][0]['faceset_id']}
+    with TestClient(app, base_url='http://127.0.0.1:8030') as client:
+        response = client.post('/api/preview', json=selector)
+        conflict = client.post('/api/preview', json={**selector, 'inspection_id': request['inspection_id']})
+    assert conflict.status_code == 422
+    session = FixtureSession.instances[-1]
+    assert session.released and app.state.jobs.list() == []
+    if face_count == 1:
+        assert response.status_code == 200, response.text
+        assert json.loads(response.headers['X-Preview-Meta'])['frame_index'] == 1500
+        assert session.inferred == 1
+    else:
+        assert response.status_code == 422, response.text
+        assert response.json()['error']['code'] == 'PREVIEW_SINGLE_FACE_REQUIRED'
+        assert session.inferred == 0
+
+
 def test_six_gigabyte_profile_downscales_preview_frame(tmp_path, monkeypatch):
     import av
     import hashlib
@@ -234,3 +270,95 @@ def test_configure_temporal_installs_both_stabilizers():
     assert isinstance(stub.tracker.stabilizer, TrackTemporalStabilizer)
     assert isinstance(stub.compositor.histogram_stabilizer, TemporalStabilizer)
     assert stub.swapper._hysteresis == {}
+
+
+def test_single_face_index_selects_requested_face_from_left_to_right(tmp_path, monkeypatch):
+    app, payload = preview_fixture(tmp_path, monkeypatch)
+    request = payload["request"]
+    image, result = arrays()
+    right_face = SimpleNamespace(box=np.array([200, 10, 260, 70], np.float32), landmarks106=result.observations[0].observation.landmarks106, pose=(0, 0, 0))
+    left_face = SimpleNamespace(box=np.array([20, 10, 80, 70], np.float32), landmarks106=result.observations[0].observation.landmarks106, pose=(0, 0, 0))
+    seen_boxes = []
+
+    def fake_infer(self, frame_image, **kwargs):
+        self.inferred += 1
+        seen_boxes.append([(item.track_id, float(item.observation.box[0])) for item in kwargs["tracked"].faces])
+        return result
+
+    monkeypatch.setattr(app.state.media.frames, "read", lambda path, *, frame_index: SimpleNamespace(image=image, frame_index=frame_index, timestamp_sec=60.0))
+    monkeypatch.setattr(FixtureSession, "set_frame_timestamp", lambda self, timestamp: None, raising=False)
+    monkeypatch.setattr(FixtureSession, "track_frame",
+                        lambda self, img, **kwargs: SimpleNamespace(faces=(SimpleNamespace(track_id=0, observation=right_face),
+                                                                           SimpleNamespace(track_id=1, observation=left_face))),
+                        raising=False)
+    monkeypatch.setattr(FixtureSession, "infer_frame", fake_infer)
+
+    base = {"target_path": request["target_path"], "frame_index": 1500, "single_face_source": request["face_mappings"][0]["faceset_id"]}
+    with TestClient(app, base_url="http://127.0.0.1:8030") as client:
+        ambiguous = client.post("/api/preview", json=base)
+        first = client.post("/api/preview", json={**base, "single_face_index": 0})
+        second = client.post("/api/preview", json={**base, "single_face_index": 1})
+    assert ambiguous.status_code == 422
+    assert ambiguous.json()["error"]["code"] == "PREVIEW_SINGLE_FACE_REQUIRED"
+    assert first.status_code == 200 and second.status_code == 200
+    assert seen_boxes == [[(0, 20.0)], [(0, 200.0)]]
+
+
+def test_identity_lock_inspection_seeks_past_max_frames_and_seeds_tracks(tmp_path, monkeypatch):
+    import av
+    import hashlib
+    from fractions import Fraction
+    from roop_3d.core.storage import atomic_json
+    from roop_3d.engine.detection.track_policy import TrackPolicy
+    from roop_3d.identity.report import write_report
+    from roop_3d.media.schema import BoundingBox, FaceInspection, FaceTrack, PoseRange
+
+    target_path = tmp_path / "roop_3d/.runtime/media/long_seek.mp4"
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    with av.open(str(target_path), "w") as output:
+        stream = output.add_stream("mpeg4", rate=25)
+        stream.width, stream.height, stream.pix_fmt = 64, 64, "yuv420p"
+        stream.time_base = stream.codec_context.time_base = Fraction(1, 25)
+        stream.codec_context.gop_size = 10
+        for index in range(120):
+            frame = av.VideoFrame.from_ndarray(np.full((64, 64, 3), index % 200, np.uint8), format="bgr24")
+            frame.pts, frame.time_base = index, Fraction(1, 25)
+            for packet in stream.encode(frame):
+                output.mux(packet)
+        for packet in stream.encode(None):
+            output.mux(packet)
+
+    digest = hashlib.sha256(target_path.read_bytes()).hexdigest()
+    policy = TrackPolicy()
+    insp_id = "c" * 32
+    report_sha = write_report(tmp_path, {
+        "inspection_id": insp_id,
+        "target_sha256": digest,
+        "tracking_policy_fingerprint": policy.fingerprint(),
+        "tracks": {"track_0000": {"persistent_id": 0, "signature": {"centroid": [1.0] + [0.0] * 511, "anchors": [[0.9, 0.4] + [0.0] * 510]}}},
+    })
+    insp = FaceInspection(inspection_id=insp_id, target_sha256=digest, detector_model_id="fixture", detector_sha256="0" * 64,
+                          tracks=(FaceTrack(track_id="track_0000", persistent_id=0, first_frame=0, last_frame=119,
+                                            first_timestamp_seconds=0.0, last_timestamp_seconds=119 / 25.0,
+                                            bounding_box=BoundingBox(x1=10, y1=10, x2=50, y2=50), pose_range=PoseRange(),
+                                            thumbnail_base64="", sampled_detections=8),),
+                          decoded_frames=120, sampled_frames=12, truncated=False, tracking_method="identity_lock_v1",
+                          tracking_policy_fingerprint=policy.fingerprint(), detection_threshold=0.5, identity_report_sha256=report_sha)
+    atomic_json(tmp_path, f"roop_3d/.runtime/inspections/{insp.inspection_id}.json", insp.model_dump(mode="json"))
+
+    app, payload = preview_fixture(tmp_path, monkeypatch)
+    payload["request"]["target_path"] = "roop_3d/.runtime/media/long_seek.mp4"
+    payload["request"]["inspection_id"] = insp.inspection_id
+    payload["frame_index"] = 100
+    payload["timestamp"] = 4.0
+
+    seeded_calls = []
+    monkeypatch.setattr(module.PreviewService, "MAX_FRAMES", 50)
+    monkeypatch.setattr(FixtureSession, "tracker", SimpleNamespace(seed_tracks=lambda seeds: seeded_calls.append(seeds)), raising=False)
+
+    with TestClient(app, base_url="http://127.0.0.1:8030") as client:
+        response = client.post("/api/v1/workstation/preview", json=payload)
+    assert response.status_code == 200, response.text
+    assert response.json()["frame_index"] == 100
+    assert any("seeked to playhead keyframe" in note for note in response.json()["notes"])
+    assert len(seeded_calls) == 1 and seeded_calls[0][0][0] == 0 and len(seeded_calls[0][0][2]) == 1

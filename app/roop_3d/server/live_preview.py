@@ -93,7 +93,9 @@ class LivePreviewPayload(Contract):
     detector_model_id: Literal['scrfd', 'retinaface', 'yoloface'] | None = None
     # media + frame
     target_path: str = Field(min_length=1, max_length=1024)
-    inspection_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    inspection_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    single_face_source: str | None = Field(default=None, pattern=_FACESET)
+    single_face_index: int | None = Field(default=None, ge=0, le=63)
     identity_lock_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     frame_index: int | None = Field(default=None, ge=0, le=10_000_000)
     timestamp: float | None = Field(default=None, ge=0, le=86400)
@@ -158,6 +160,18 @@ class LivePreviewPayload(Contract):
             raise ValueError("Supply exactly one of frame_index or timestamp")
         explicit = self.face_mappings is not None
         has_target = bool(self.target_face_id) + self.all_faces
+        if self.single_face_source:
+            if (self.inspection_id or self.identity_lock_id or explicit or has_target or self.source_face_ids
+                    or self.fsz_faceset_id or self.cluster_index is not None or self.face_segments
+                    or self.parameter_curves):
+                raise ValueError("Single-face preview cannot use tracked selectors or edits")
+            if self.identity_blend and self.single_face_source not in self.identity_blend.source_face_ids:
+                raise ValueError("The preview source must be part of the identity blend")
+            return self
+        if self.single_face_index is not None:
+            raise ValueError("single_face_index requires single_face_source")
+        if not self.inspection_id:
+            raise ValueError("Tracked previews require an inspection")
         if explicit and (self.source_face_ids or self.fsz_faceset_id or self.target_face_id or self.all_faces):
             raise ValueError("face_mappings cannot be combined with source/target selectors")
         if not explicit:
@@ -186,9 +200,15 @@ class LivePreviewPayload(Contract):
 
     def faceset_ids(self) -> tuple[str, ...]:
         ids = list(self.resolved_sources()[0])
+        if self.single_face_source:
+            ids.append(self.single_face_source)
         ids += [m.faceset_id for m in self.face_mappings or ()]
         ids += [s.faceset_id for s in self.face_segments or () if s.faceset_id]
         return tuple(dict.fromkeys(ids))
+
+    @property
+    def media_id(self) -> str:
+        return self.inspection_id or hashlib.sha256(self.target_path.encode()).hexdigest()[:32]
 
     def validate_restorer(self) -> None:
         # gpen, codeformer, gfpgan and ultramax each have their own adapter (and ONNX engine) in the preview compositor.
@@ -204,7 +224,7 @@ class LivePreviewPayload(Contract):
     def config_digest(self) -> dict[str, Any]:
         """Everything that changes the pixels, nothing that selects the frame."""
         value = self.model_dump(mode="json", exclude={"frame_index", "timestamp"})
-        for key in ("identity_lock_id", "pose_strength", "ambient_fill", "hairline_offset_px", "occlusion_threshold", *PROTECTION_FIELDS):
+        for key in ("single_face_source", "identity_lock_id", "pose_strength", "ambient_fill", "hairline_offset_px", "occlusion_threshold", *PROTECTION_FIELDS):
             if value[key] is None:
                 value.pop(key)
         if value.get("mask_base64"):
@@ -365,7 +385,10 @@ class LivePreviewService:
                     row.append(None)
             stamps[faceset_id] = row
         settings = hashlib.sha256(self.state.settings.model_dump_json().encode()).hexdigest()[:16]
-        return {"settings": settings, "facesets": stamps}
+        stamp = {"settings": settings, "facesets": stamps}
+        if payload.single_face_source:
+            stamp["target"] = self.media_info(payload.target_path).stamp
+        return stamp
 
     def config_hash(self, payload: LivePreviewPayload) -> str:
         from roop_3d.engine.registry import EngineRegistry
@@ -415,7 +438,7 @@ class LivePreviewService:
         # Nominal FPS cannot identify a VFR frame. Preserve public config hashes while keeping
         # timestamp selectors separate from ordinal selectors and from one another.
         selector = f"timestamp:{payload.timestamp.hex()}" if payload.timestamp is not None else index
-        return payload.inspection_id, selector, digest
+        return payload.media_id, selector, digest
 
     async def frames(self, payload: LivePreviewPayload, indices: list[int], cancel: Event, *,
                      budget_s: float | None = None, strict: bool = True) -> tuple[str, list[FrameOutcome]]:
@@ -469,9 +492,9 @@ class LivePreviewService:
                         # Once decoded, timestamp and ordinal selectors may safely share this exact frame.
                         # Never alias a VFR timestamp through its rounded nominal-FPS index.
                         actual = int(entry.meta["decoded_frame_index"])
-                        self.cache.put((payload.inspection_id, actual, digest), entry)
+                        self.cache.put((payload.media_id, actual, digest), entry)
                         stamp = float(entry.meta["timestamp"])
-                        self.cache.put((payload.inspection_id, f"timestamp:{stamp.hex()}", digest), entry)
+                        self.cache.put((payload.media_id, f"timestamp:{stamp.hex()}", digest), entry)
                         results.append(FrameOutcome(index, "ready", entry))
                     except EngineBusy as busy:
                         halted = busy.stage
@@ -487,8 +510,7 @@ class LivePreviewService:
             self._slot.release()
 
     # -- building the engine request ---------------------------------------------------
-    def _build(self, payload: LivePreviewPayload) -> PreviewRequest:
-        payload.validate_restorer()
+    def _tracked_mappings(self, payload: LivePreviewPayload):
         root = self.state.root
         inspection_path = safe_path(root, f"roop_3d/.runtime/inspections/{payload.inspection_id}.json")
         if not inspection_path.is_file():
@@ -515,6 +537,15 @@ class LivePreviewService:
             mappings = tuple(TrackToFaceSetMap(track_id=item, faceset_id=sources[0]) for item in track_ids[:64])
         if any(item.track_id not in track_ids for item in mappings):
             raise DomainError("TRACK_NOT_FOUND", "Selected target face is absent from this inspection", 422)
+        return mappings, blend
+
+    def _build(self, payload: LivePreviewPayload) -> PreviewRequest:
+        payload.validate_restorer()
+        if payload.single_face_source:
+            mappings = (TrackToFaceSetMap(track_id="track_0000", faceset_id=payload.single_face_source),)
+            blend = payload.identity_blend
+        else:
+            mappings, blend = self._tracked_mappings(payload)
 
         restoring = payload.restorer in ("gpen", "codeformer", "gfpgan", "ultramax")
         blend_amount = (payload.restoration_blend if payload.restoration_blend is not None else 0.7) if restoring else 0.0
@@ -582,13 +613,13 @@ class LivePreviewService:
         if payload.mask_strokes:
             info = self.media_info(payload.target_path)
             mask = rasterize_strokes(payload.mask_strokes, info.width, info.height, mask)
-        job = JobRequest(engine_id=payload.engine_id, target_path=payload.target_path, inspection_id=payload.inspection_id, face_mappings=mappings,
+        job = JobRequest(engine_id=payload.engine_id, target_path=payload.target_path, inspection_id=payload.media_id, face_mappings=mappings,
                          swapper_model_id=payload.swapper_model_id, detector_model_id=payload.detector_model_id,
                          identity_lock_id=payload.identity_lock_id,
                          processing="local", mask_base64=mask, workstation_parameters=parameters,
                          parameter_curves=payload.parameter_curves, identity_blend=blend, face_segments=payload.face_segments,
                          export=payload.export)
-        return PreviewRequest(request=job, timestamp=0, parameters=parameters)
+        return PreviewRequest(request=job, timestamp=0, parameters=parameters, single_face_index=payload.single_face_index)
 
     def _render_one(self, payload: LivePreviewPayload, base: PreviewRequest, info: _MediaInfo, index: int,
                     digest: str, cancel: Event) -> CacheEntry:
@@ -596,7 +627,10 @@ class LivePreviewService:
         request = base.model_copy(update={"timestamp": min(timestamp, 86400.0),
                                          "frame_index": index if payload.frame_index is not None else None})
         try:
-            raw = self.state.previews.render(request, cancel, raw=True)
+            if payload.single_face_source:
+                raw = self.state.previews.render(request, cancel, raw=True, single_face=True)
+            else:
+                raw = self.state.previews.render(request, cancel, raw=True)
         except DomainError as error:
             if error.code == "PREVIEW_CAPACITY":
                 raise EngineBusy(self._running_stage() or "GPU_CAPACITY") from None
@@ -606,7 +640,7 @@ class LivePreviewService:
         image = raw["buffers"].get(payload.solo_node)
         if image is None:
             raise DomainError("SOLO_NODE_UNAVAILABLE", f"Pipeline node '{payload.solo_node}' produced no buffer for this frame", 422)
-        meta = {"media_id": payload.inspection_id, "frame_index": raw["frame_index"], "swap_config_hash": digest,
+        meta = {"media_id": payload.media_id, "frame_index": raw["frame_index"], "swap_config_hash": digest,
                 "solo_node": payload.solo_node, "width": int(image.shape[1]), "height": int(image.shape[0]),
                 "decoded_frame_index": raw["frame_index"], "timestamp": raw["timestamp"], "faces": raw.get("faces", []),
                 "applied": self._applied(payload), "unsupported": payload.unsupported(), "notes": raw.get("notes", []),
@@ -720,7 +754,7 @@ def _registered(request: Request, config: str, media_id: str | None) -> LivePrev
     payload = _service(request).configs.get(config)
     if payload is None:
         raise DomainError("PREVIEW_CONFIG_UNKNOWN", "Unknown swap configuration; POST /api/preview first", 404)
-    if media_id is not None and media_id != payload.inspection_id:
+    if media_id is not None and media_id != payload.media_id:
         raise DomainError("MEDIA_MISMATCH", "media_id does not belong to this swap configuration", 409)
     return payload
 
@@ -846,5 +880,5 @@ async def target_preview_seq(request: Request, config: str = Query(min_length=8,
                **({"stage": item.stage} if item.stage else {}), **({"error": item.error} if item.error else {}),
                **({"url": f"/api/target/preview?config={digest}&frame_index={item.index}"} if item.status == "ready" else {})}
               for item in outcomes]
-    return JSONResponse({"media_id": payload.inspection_id, "swap_config_hash": digest, "frames": frames},
+    return JSONResponse({"media_id": payload.media_id, "swap_config_hash": digest, "frames": frames},
                         headers={"Cache-Control": "no-store"})

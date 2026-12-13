@@ -35,7 +35,7 @@ from roop_3d.faceset.faceset_reader import FaceSetReader
 from roop_3d.faceset.schemas import FaceSetDocument
 from roop_3d.jobs.schema import JobOutput, JobProgress, JobRecord, JobState
 from roop_3d.media.schema import FaceInspection
-from roop_3d.media.video_reader import VideoReader
+from roop_3d.media.video_reader import VideoReader, windowed_frames
 from roop_3d.media.video_writer import encode_video
 from roop_3d.models.catalog import ModelCatalog, render_dependencies
 from roop_3d.compositor.pipeline import CompositeOptions
@@ -65,6 +65,8 @@ class PipelineCheckpoint(Contract):
     settings_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     faceset_sha256: dict[str, str] = Field(default_factory=dict)
     completed_frame: int = Field(default=-1, ge=-1, strict=True)
+    # First frame this job saves: 0, or the first frame of the trim window (frames before it are never written).
+    first_frame: int = Field(default=0, ge=0, strict=True)
     total_frames: int | None = Field(default=None, ge=1, strict=True)
     runtime_profile: RuntimeProfile = "cpu"
     retry_profile: RuntimeProfile | None = None
@@ -228,7 +230,7 @@ class MasterPipelineRunner:
                                             runtime_profile=profile)
             self._write_checkpoint(checkpoint)
         if checkpoint.completed_frame >= 0:
-            for frame in range(checkpoint.completed_frame + 1):
+            for frame in range(checkpoint.first_frame, checkpoint.completed_frame + 1):
                 path = owned(self.root, self._frame_relative(job_id, frame))
                 if not path.is_file() or path.stat().st_size <= 0:
                     raise DomainError("JOB_CHECKPOINT_FRAMES_MISSING", "Checkpoint frame data is incomplete", 409)
@@ -670,6 +672,8 @@ class MasterPipelineRunner:
         scene_cuts: list[int] = []
         swapped_ranges: list[list[int]] = []
         identity_report = None
+        first_decoded: int | None = None
+        window_total = total_frames
 
         try:
             signal = self._control_signal(control)
@@ -727,9 +731,25 @@ class MasterPipelineRunner:
                     if gpen is not None:
                         session.compositor.restorer = GpenRestorer(self.catalog, runtime_config)
             mark_running()
-            if checkpoint.completed_frame >= 0:
-                # Show the saved position immediately; inference replays the earlier frames to rebuild tracker state.
-                report_progress(JobProgress(frame=checkpoint.completed_frame + 1, total_frames=total_frames, stage="resume"))
+            # A trim is applied to the work, not only to the mux: the angle scan and the swap read just the
+            # [start, end) window (indices stay absolute), and progress counts frames inside that window.
+            trim_start = Fraction(str(record.request.trim_start_seconds)) if record.request.trim_start_seconds is not None else None
+            trim_end = Fraction(str(record.request.trim_end_seconds)) if record.request.trim_end_seconds is not None else None
+            trimmed = trim_start is not None or trim_end is not None
+            window_first, window_total = 0, total_frames
+            if trimmed:
+                try:
+                    rate = Fraction(self.media.probe(record.request.target_path).fps_rational or 0)
+                except (TypeError, ValueError, ZeroDivisionError, AttributeError):
+                    rate = Fraction(0)
+                if rate > 0:
+                    window_first = int(-(-(trim_start or 0) * rate // 1))        # ceil: first frame at/after start
+                    last = int(-(-trim_end * rate // 1)) if trim_end is not None else (total_frames or 0)
+                    if total_frames is not None:
+                        last = min(last, total_frames)
+                    window_total = max(1, last - window_first) if last > window_first else None
+                else:
+                    window_total = None
 
             angle_scan = getattr(session, "scan_angle_trajectories", None)
             install_angle_scan = getattr(session, "set_angle_trajectories", None)
@@ -742,20 +762,28 @@ class MasterPipelineRunner:
 
                 def scan_progress(scanned: int) -> None:
                     self._check_control(control, checkpoint, last_completed)
-                    if scanned % 30 == 0 or scanned == total_frames:
-                        reported = min(scanned, total_frames) if total_frames is not None else scanned
-                        report_progress(JobProgress(frame=reported, total_frames=total_frames, stage="angle_scan"))
+                    if scanned % 30 == 0 or scanned == window_total:
+                        reported = min(scanned, window_total) if window_total is not None else scanned
+                        report_progress(JobProgress(frame=reported, total_frames=window_total, stage="angle_scan"))
 
                 trajectories = angle_scan(target, numeric_ids, fps=scan_fps, hdr_policy=hdr_policy,
                     min_cutoff=settings.temporal_min_cutoff, beta=settings.temporal_beta,
-                    derivative_cutoff=settings.temporal_d_cutoff, on_frame=scan_progress)
+                    derivative_cutoff=settings.temporal_d_cutoff, on_frame=scan_progress,
+                    **({"window": (trim_start, trim_end)} if trimmed else {}))
                 install_angle_scan(trajectories)
-                if total_frames is None:
+                if window_total is None:
                     report_progress(JobProgress(frame=max((len(items) for items in trajectories.values()), default=0),
                                                 total_frames=None, stage="angle_scan"))
 
+            if checkpoint.completed_frame >= 0:
+                # Show the saved position before rendering; inference replays the earlier frames to rebuild tracker
+                # state. Reported after the angle scan: the scan restarts its count from 0, and the job store only
+                # accepts a lower count on the hand-off out of the scan, so a resume reported first failed the job
+                # with PROGRESS_REGRESSION. (One frame of margin: the estimated window start may differ by one.)
+                report_progress(JobProgress(frame=max(0, checkpoint.completed_frame - window_first) if trimmed
+                                            else checkpoint.completed_frame + 1, total_frames=window_total, stage="resume"))
             reader = VideoReader(target, hardware="auto", hdr_policy=hdr_policy)
-            frames = reader.frames()
+            frames = windowed_frames(reader, trim_start, trim_end)
             # Frames <= resume_after were saved by an earlier attempt: they are still inferred (tracker / temporal state)
             # but never written again.
             resume_after = checkpoint.completed_frame
@@ -845,13 +873,17 @@ class MasterPipelineRunner:
                         if hub is not None:
                             hub.publish(item.payload, frame_index=decoded.index, timestamp_s=float(decoded.timestamp.seconds),
                                         stage_ms=(walls.get("track", 0.0), walls.get("swap", 0.0), walls.get("composite", 0.0)))
+                        if first_decoded is None:
+                            first_decoded = decoded.index
+                            if checkpoint.first_frame != first_decoded:
+                                checkpoint = checkpoint.model_copy(update={"first_frame": first_decoded})
                         if item.meta.get("saved"):
                             last_completed = decoded.index
-                            completed = decoded.index + 1
+                            completed = decoded.index + 1 - first_decoded      # frames into the (trim) window
                             elapsed = max(time.monotonic() - started, 1e-6)
                             work_ms = sum(walls.get(name, 0.0) for name, _ in stages)
                             advisory_msg = watchdog.advisory_badges[-1]["badge"] if watchdog.advisory_badges else None
-                            report_progress(JobProgress(frame=completed, total_frames=total_frames,
+                            report_progress(JobProgress(frame=completed, total_frames=window_total,
                                 fps=completed / elapsed, stage="render", stage_latency_ms=work_ms,
                                 advisory=advisory_msg,
                                 stage_timings_ms=self._stage_timings(result, session, walls.get("decode", 0.0),
@@ -898,7 +930,7 @@ class MasterPipelineRunner:
 
         self._check_control(control, checkpoint, last_completed)
 
-        report_progress(JobProgress(frame=decoded_count, total_frames=total_frames, stage="mux"))
+        report_progress(JobProgress(frame=decoded_count, total_frames=window_total, stage="mux"))
 
         def completed_frame(decoded):
             self._check_control(control, checkpoint, last_completed)

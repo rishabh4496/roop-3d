@@ -133,7 +133,8 @@ class FaceAnalyzer:
             validity = {"geometry": why, "agrees_with_106": None if np.isnan(fraction) else round(fraction, 3)}
             if tier == "profile_tolerant" and not (plausible and agrees):
                 continue
-            if tier == "primary" and not plausible and why in ("face_too_small",):
+            if tier == "primary" and ((not plausible and why in ("face_too_small", "box_aspect", "vertical_order"))
+                                      or (kps106 is not None and not agrees)):
                 continue
             validity["valid"] = bool(plausible and agrees)
             kps68, status = None, "unavailable"

@@ -30,6 +30,24 @@ module.exports = {
       }
     },
     {
+      // React UI 2.0 (served at /v2/). Built after UI 1.0: it reuses UI 1.0's sources and node_modules.
+      when: "{{!exists('app/roop_3d_ui_v2/node_modules') || !exists('app/roop_3d_ui_v2/dist')}}",
+      method: "shell.run",
+      params: {
+        path: "app/roop_3d_ui_v2",
+        message: ["npm ci", "npx --no-install vite build"],
+        on: [{ event: "/(npm error|npm ERR!)/i", break: true }]
+      }
+    },
+    {
+      when: "{{exists('app/roop_3d_ui_v2/node_modules') && exists('app/roop_3d_ui_v2/dist')}}",
+      method: "shell.run",
+      params: {
+        path: "app/roop_3d_ui_v2",
+        message: ["npx --no-install vite build"]
+      }
+    },
+    {
       method: "shell.run",
       params: {
         path: ".",

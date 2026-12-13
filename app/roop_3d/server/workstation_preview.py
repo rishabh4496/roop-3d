@@ -9,7 +9,8 @@ from threading import Event, Lock
 import time
 from typing import Literal
 import uuid
-from dataclasses import replace
+from dataclasses import is_dataclass, replace
+from types import SimpleNamespace
 from roop_3d.reconstruction.pose_blend import reblend
 
 import cv2
@@ -55,6 +56,7 @@ class PreviewRequest(Contract):
     request: JobRequest
     timestamp: float = Field(ge=0, le=86400)
     frame_index: int | None = Field(default=None, ge=0, le=10_000_000)
+    single_face_index: int | None = Field(default=None, ge=0, le=63)
     parameters: WorkstationParameters = WorkstationParameters()
     x: SweepAxis | None = None
     y: SweepAxis | None = None
@@ -159,7 +161,7 @@ class PreviewService:
         self.lock = Lock()
         self.scheduler = state.worker.scheduler if state.worker is not None else RuntimeScheduler()
 
-    def render(self, value: PreviewRequest, cancel: Event, *, raw: bool = False):
+    def render(self, value: PreviewRequest, cancel: Event, *, raw: bool = False, single_face: bool = False):
         """Run one preview. `raw=True` keeps buffers as ndarrays instead of JPEG data URLs.
 
         Inference is a gate "preview" section: it is refused immediately (EngineBusy, 503) while a
@@ -170,9 +172,9 @@ class PreviewService:
         EngineRegistry().validate(value.request.engine_id)
         gate = getattr(self.state, 'engine_gate', None)
         with gate.preview_section() if gate is not None else nullcontext():
-            return self._render(value, cancel, raw)
+            return self._render(value, cancel, raw, single_face=single_face)
 
-    def _render(self, value: PreviewRequest, cancel: Event, raw: bool):
+    def _render(self, value: PreviewRequest, cancel: Event, raw: bool, *, single_face: bool = False):
         pack = (lambda image: image) if raw else encode
         if not self.lock.acquire(blocking=False):
             raise DomainError('PREVIEW_BUSY', 'Another preview is running; try again shortly', 409)
@@ -194,8 +196,20 @@ class PreviewService:
                 raise DomainError('PREVIEW_CAPACITY', 'Rendering currently owns the available execution capacity', 409)
             runner = MasterPipelineRunner(self.state.root, self.state.models, self.state.media, lambda: settings)
             # Reuse target hashes, inspection identity and FaceSet validation without creating a job/checkpoint.
-            target, _, _, sources, labels_to_ids, _ = runner._prepare_inputs(JobRecord(request=value.request), settings)
-            _, identity_guard = runner.identity_context(value.request, labels_to_ids, settings)
+            if single_face:
+                target = self.state.media.path(value.request.target_path)
+                mapping = value.request.face_mappings[0]
+                source_ids = (value.request.identity_blend.source_face_ids if value.request.identity_blend
+                              else (mapping.faceset_id,))
+                documents = [runner.faceset_reader.read(runner._faceset_path(item), faceset_id=item)
+                             for item in source_ids]
+                if any(doc.faceset_id != item for doc, item in zip(documents, source_ids)):
+                    raise DomainError('FACESET_ID_MISMATCH', 'FaceSet archive identity does not match its catalog ID', 422)
+                document = blend_documents(documents, value.request.identity_blend) if value.request.identity_blend else documents[0]
+                sources, labels_to_ids, identity_guard = {0: document}, {mapping.track_id: 0}, None
+            else:
+                target, _, _, sources, labels_to_ids, _ = runner._prepare_inputs(JobRecord(request=value.request), settings)
+                _, identity_guard = runner.identity_context(value.request, labels_to_ids, settings)
             if value.identity_blend is not None:
                 blend = value.identity_blend
                 blended = blend_documents([runner.faceset_reader.read(runner._faceset_path(item), faceset_id=item)
@@ -210,12 +224,12 @@ class PreviewService:
             select_swapper = getattr(session, "select_swapper", None)
             if callable(select_swapper):
                 select_swapper(value.request.swapper_model_id or settings.swapper_model_id)
-            tracking = runner.tracking_options(value.request)
+            tracking = {} if single_face else runner.tracking_options(value.request)
             session.prepare_session(next(iter(sources.values())), track_ids=set(sources), sources_by_track=sources,
                                     retarget='off' if value.effective_parameters.uses_mesh_projection() else 'auto',
                                     **value.effective_parameters.session_options(),
                                     **tracking)
-            if hasattr(session, 'set_target_registry') and hasattr(self.state.media, 'target_locks'):
+            if not single_face and not tracking and hasattr(session, 'set_target_registry') and hasattr(self.state.media, 'target_locks'):
                 session.set_target_registry(self.state.media.target_locks.registry(value.request.target_path))
             if getattr(session, 'compositor', None) is not None:
                 session.compositor.track_labels = {number: label for label, number in labels_to_ids.items()}
@@ -252,17 +266,71 @@ class PreviewService:
             target_time = Fraction(str(value.timestamp))
             seek_threshold = Fraction(1, 10)
 
-            with open_media(target) as container:
-                stream = container.streams.video[0]
-                time_base = Fraction(stream.time_base)
-                start_offset = (stream.start_time or 0) * time_base
-                rate = stream.average_rate or stream.base_rate or 25
-                fps = float(rate) if rate else 25.0
+            if not single_face:
+                with open_media(target) as container:
+                    stream = container.streams.video[0]
+                    time_base = Fraction(stream.time_base)
+                    start_offset = (stream.start_time or 0) * time_base
+                    rate = stream.average_rate or stream.base_rate or 25
+                    fps = float(rate) if rate else 25.0
+                if value.frame_index is not None and target_time == 0:
+                    target_time = Fraction(value.frame_index) / Fraction(str(fps))
 
-            replay = (target_time <= seek_threshold or value.frame_index is not None or bool(tracking)
-                      or value.request.identity_lock_id is not None
-                      or self.state.media.probe(value.request.target_path).vfr is True)
-            if replay:
+            is_vfr = (self.state.media.probe(value.request.target_path).vfr is True) if not single_face else False
+            short_replay = ((value.frame_index is not None and value.frame_index <= 90)
+                            or (value.frame_index is None and target_time <= Fraction(3, 1)))
+            replay = not single_face and (
+                target_time <= seek_threshold
+                or is_vfr
+                or (value.frame_index is not None and value.frame_index <= 90)
+                or ((bool(tracking) or value.request.identity_lock_id is not None) and short_replay)
+            )
+            if not single_face and not replay and tracking and getattr(session, 'tracker', None) is not None and hasattr(session.tracker, 'seed_tracks'):
+                try:
+                    from roop_3d.identity.report import read_report
+                    report = read_report(self.state.root, value.request.inspection_id)
+                    seeds = []
+                    for label, track_doc in (report.get('tracks') or {}).items():
+                        sig = track_doc.get('signature') or {}
+                        centroid = sig.get('centroid') or []
+                        anchors = sig.get('anchors') or []
+                        if centroid:
+                            pid = int(track_doc.get('persistent_id', int(label.removeprefix('track_'))))
+                            seeds.append((pid, np.asarray(centroid, np.float32), [np.asarray(a, np.float32) for a in anchors]))
+                    if seeds:
+                        session.tracker.seed_tracks(seeds)
+                except Exception:
+                    pass
+            if single_face:
+                selector = (dict(frame_index=value.frame_index) if value.frame_index is not None
+                            else dict(timestamp=value.timestamp))
+                decoded = self.state.media.frames.read(value.request.target_path, **selector)
+                image = decoded.image
+                if image.shape[0] * image.shape[1] > 3840 * 2160:
+                    raise DomainError('PREVIEW_SIZE_BUDGET', 'Preview input exceeds the 4K frame budget', 422)
+                if admission.profile == '6gb' and max(image.shape[:2]) > 512:
+                    scale = 512 / max(image.shape[:2])
+                    image = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+                    decoded = replace(decoded, image=image)
+                session.set_frame_timestamp(decoded.timestamp_sec)
+                inference = parameters.inference_options()
+                tracked = session.track_frame(image, pose_blend=inference.get('pose_blend'),
+                                              render_mode=inference.get('render_mode'))
+                if value.single_face_index is not None:
+                    ordered = sorted(tracked.faces, key=lambda item: float(item.observation.box[0]))
+                    if not ordered:
+                        raise DomainError('PREVIEW_SINGLE_FACE_REQUIRED', 'No face detected on this frame. Try another frame.', 422)
+                    chosen = ordered[min(max(0, value.single_face_index), len(ordered) - 1)]
+                    chosen = replace(chosen, track_id=0) if is_dataclass(chosen) else SimpleNamespace(**{**vars(chosen), 'track_id': 0})
+                    tracked = replace(tracked, faces=(chosen,)) if is_dataclass(tracked) else SimpleNamespace(faces=(chosen,))
+                elif len(tracked.faces) != 1:
+                    message = ('Scan faces and assign a person to preview a frame with multiple faces.'
+                               if tracked.faces else 'No face detected on this frame. Try another frame.')
+                    raise DomainError('PREVIEW_SINGLE_FACE_REQUIRED', message, 422)
+                check()
+                result = session.infer_frame(image, tracked=tracked, **inference)
+                selected = (decoded, result, decoded.timestamp_sec, decoded.frame_index)
+            elif replay:
                 with closing(VideoReader(target, hardware='software', cancel=cancel).frames()) as frames:
                     for frame in frames:
                         check()
@@ -339,10 +407,13 @@ class PreviewService:
             frame, result, timestamp, frame_index = selected
             if not result.replacements and value.request.face_segments is None:
                 raise DomainError('PREVIEW_TRACK_MISSING', 'No mapped face is visible at this playhead frame', 422)
+            tracking_note = ('Single-face preview of the current frame.' if single_face else
+                             'Single-frame preview, tracking and compositor replayed from frame zero.' if replay else
+                             'Single-frame preview, seeked to playhead keyframe; temporal smoothing resets per variant.')
             response = {'frame_index': frame_index, 'timestamp': timestamp,
                         'width': frame.image.shape[1], 'height': frame.image.shape[0],
                         'profile': admission.profile, 'provider': admission.provider,
-                        'notes': ['Single-frame preview, tracking and compositor replayed from frame zero.' if replay else 'Single-frame preview, seeked to playhead keyframe; temporal smoothing resets per variant.',
+                        'notes': [tracking_note,
                                   'Mesh blend: TPS at 0, perspective 3D proxy projection at 1; canonical geometry and camera are estimates.' if parameters.pose_mode == 'mesh_blend' else 'Reference retarget mode: observed dense landmarks; mesh projection is not selected.',
                                   'Matte uses the reference BiSeNet parser with landmark-hull fallback; no XSeg adapter.']}
             fallbacks = sorted({item.fallback_reason for item in result.replacements

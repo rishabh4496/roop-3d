@@ -338,7 +338,7 @@ class ProjectStore:
                     raise ValueError()
             except (OSError, ValueError):
                 raise DomainError("PROJECT_CHECKPOINT_INVALID", "Checkpoint identity or completed frame is invalid", 409) from None
-            for index in range(checkpoint.completed_frame + 1):
+            for index in range(checkpoint.first_frame, checkpoint.completed_frame + 1):
                 frame = owned(self.root, f"roop_3d/.runtime/jobs/{record.job_id}/frames/{index:08d}.png")
                 if not frame.is_file() or frame.stat().st_size == 0:
                     raise DomainError("PROJECT_CHECKPOINT_FRAMES_MISSING", "Completed checkpoint frame data is missing", 409)

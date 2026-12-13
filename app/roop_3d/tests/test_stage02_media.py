@@ -125,3 +125,53 @@ def test_renamed_network_playlist_is_denied_without_connection(tmp_path: Path) -
             MediaService(tmp_path, ModelCatalog()).probe(path.relative_to(tmp_path).as_posix())
         assert error.value.code == "MEDIA_DECODE_FAILED"
         assert not select.select([listener], [], [], 0.1)[0]
+
+
+def test_video_reader_sample_step_skips_unwanted_frames(video) -> None:
+    from contextlib import closing
+    from roop_3d.media.video_reader import VideoReader
+    service, rel_path = video
+    full_path = service.path(rel_path)
+    with closing(VideoReader(full_path).frames(sample_step=3)) as frames:
+        seen = [(frame.index, frame.image is None) for frame in frames]
+    assert [idx for idx, skipped in seen if not skipped] == [0, 3, 6]
+    assert all(skipped for idx, skipped in seen if idx not in (0, 3, 6))
+
+
+def test_face_analyzer_rejects_primary_detection_failing_106_agreement() -> None:
+    from types import SimpleNamespace
+    from roop_3d.media.face_analysis import FaceAnalyzer
+
+    box = np.array([20.0, 20.0, 80.0, 80.0], np.float32)
+    kps5 = np.array([[35, 38], [65, 38], [50, 52], [38, 66], [62, 66]], np.float32)
+    far_106 = np.zeros((106, 2), np.float32)
+    detector = SimpleNamespace(detect_scored=lambda image, th: ([(box, kps5, 0.92)], {"model_id": "fixture"}))
+    engine = SimpleNamespace(has_106=True, has_68=False, landmarks106=lambda img, b: far_106, signature=lambda: "fx")
+    analyzer = FaceAnalyzer(detector, recognizer=None, engine=engine)
+    assert analyzer.analyze(np.zeros((100, 100, 3), np.uint8), thumbnails=False) == []
+
+
+def test_detect_frame_faces_rejects_border_false_positive_failing_106_agreement(tmp_path: Path, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    service = MediaService(tmp_path, ModelCatalog())
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"fixture")
+    false_box = np.array([0.0, 20.0, 40.0, 80.0], np.float32)
+    false_kps = np.array([[10, 35], [30, 35], [20, 48], [12, 62], [28, 62]], np.float32)
+    real_box = np.array([120.0, 40.0, 220.0, 160.0], np.float32)
+    real_kps = np.array([[150, 75], [190, 75], [170, 105], [155, 130], [185, 130]], np.float32)
+    record = {"model_id": "fixture", "sha256": "a" * 64}
+    monkeypatch.setattr(service, "detector", SimpleNamespace(
+        detect=lambda *a, **k: ([(false_box, false_kps), (real_box, real_kps)], record),
+        catalog=SimpleNamespace(recognizer=lambda: record),
+    ))
+    monkeypatch.setattr(service.analyzer, "engine", SimpleNamespace(has_106=True, landmarks106=lambda img, b: np.zeros((106, 2), np.float32)))
+    monkeypatch.setattr(service.analyzer, "recognizer", SimpleNamespace(embed=lambda *a: np.array([1, 0, 0], np.float32)))
+    monkeypatch.setattr(service, "path", lambda _: clip)
+    monkeypatch.setattr(service, "probe", lambda _: SimpleNamespace(fps=30.0, width=400, height=300))
+    monkeypatch.setattr(service, "frame", lambda *a: np.zeros((300, 400, 3), np.uint8))
+
+    out = service.detect_frame_faces("clip", frame_index=10)
+    assert len(out["faces"]) == 1
+    assert out["faces"][0]["bbox"][0] == pytest.approx(120.0 / 400.0)
