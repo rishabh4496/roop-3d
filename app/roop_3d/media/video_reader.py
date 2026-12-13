@@ -156,11 +156,13 @@ class VideoReader:
         return image
 
     def frames(self, *, seek: Timestamp | None = None, keyframes_only: bool = False,
-               native: bool = False) -> Iterator[DecodedFrame]:
+               native: bool = False, convert_from: Fraction | None = None) -> Iterator[DecodedFrame]:
         """Indices count emitted frames in this iterator; seek results use PTS as identity.
 
         ``native=True`` yields the decoded ``av.VideoFrame`` in its source pixel format (software decode,
         no RGB conversion, no rotation applied) for encoders that must not round-trip through 8-bit RGB.
+        ``convert_from`` (seconds) skips the RGB conversion of earlier frames: they are still decoded and
+        counted, so indices stay absolute, but carry ``image=None``. Use :func:`windowed_frames` to drop them.
         """
         last: Fraction | None = None
         index = 0
@@ -224,7 +226,8 @@ class VideoReader:
                                 frame.color_primaries, frame.color_trc = ctx.color_primaries, ctx.color_trc
                             else:
                                 self._prepare_color(frame, stream)
-                            image = None if native else self._image(frame, rotation)
+                            skipped = convert_from is not None and stamp.seconds < convert_from
+                            image = None if native or skipped else self._image(frame, rotation)
                             if image is not None and image.nbytes > self.max_frame_bytes:
                                 raise DomainError("FRAME_MEMORY_BUDGET", "Upright frame exceeds byte budget", 422)
                             self.backend = "nvdec" if accelerated else "software"
@@ -267,3 +270,24 @@ class VideoReader:
             if not ok:
                 raise DomainError("PREVIEW_ENCODE_FAILED", "Thumbnail encoding failed", 422)
             yield frame.timestamp, data.tobytes()
+
+
+def windowed_frames(reader: VideoReader, start: Fraction | None = None,
+                    end: Fraction | None = None) -> Iterator[DecodedFrame]:
+    """The frames of ``[start, end)`` seconds, selected exactly as the muxer selects a trim.
+
+    Indices stay absolute (counted from the first frame of the file), so frame checkpoints, angle
+    trajectories and the muxer's ``transform`` all agree. Frames before ``start`` are decoded only to keep
+    that count (no RGB conversion); decoding stops at ``end``. With no window this is ``reader.frames()``.
+    """
+    iterator = reader.frames(convert_from=start)
+    try:
+        for frame in iterator:
+            at = frame.timestamp.seconds
+            if start is not None and at < start:
+                continue
+            if end is not None and at >= end:
+                break
+            yield frame
+    finally:
+        iterator.close()

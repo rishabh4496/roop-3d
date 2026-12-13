@@ -250,6 +250,7 @@ def test_static_mixed_graph_retries_without_tensor_rt_cuda_graph(fake_trt):
 
 
 def test_session_manager_retries_mixed_static_graph_without_cuda_graph(tmp_path, monkeypatch):
+    monkeypatch.setenv("ROOP3D_CUDA_GRAPH", "1")      # CUDA graphs are opt-in; this covers the opted-in retry
     source = tmp_path / "GPEN-BFR-512.onnx"
     onnx.save(graph(), source)
     import roop_3d.core.ort_session as module
@@ -277,6 +278,35 @@ def test_session_manager_retries_mixed_static_graph_without_cuda_graph(tmp_path,
         source, model_name=source.name, providers=(module.TRT, module.CUDA))
     assert result.provider == module.TRT
     assert attempts == ["True", "False"]
+
+
+def test_session_manager_leaves_cuda_graphs_off_by_default(tmp_path, monkeypatch):
+    # CUDA graphs + the async render pipeline crash with CUDA 906 (legacy stream vs capturing stream).
+    monkeypatch.delenv("ROOP3D_CUDA_GRAPH", raising=False)
+    source = tmp_path / "GPEN-BFR-512.onnx"
+    onnx.save(graph(), source)
+    import roop_3d.core.ort_session as module
+    import roop_3d.models.native_libraries as native_libraries
+    monkeypatch.setattr(native_libraries, "register_native_libraries", lambda: ())
+    monkeypatch.setattr(ort, "get_available_providers", lambda: [module.TRT, module.CUDA])
+    monkeypatch.setattr(ort, "preload_dlls", lambda: None, raising=False)
+    attempts = []
+
+    class Session:
+        def __init__(self, path, sess_options, providers):
+            attempts.append(providers[0][1]["trt_cuda_graph_enable"])
+
+        def get_providers(self):
+            return [module.TRT, module.CUDA]
+
+        def disable_fallback(self):
+            pass
+
+    monkeypatch.setattr(ort, "InferenceSession", Session)
+    result = SessionManager(cache_path=tmp_path / "cache", hardware_profile="12gb").create(
+        source, model_name=source.name, providers=(module.TRT, module.CUDA))
+    assert result.provider == module.TRT
+    assert attempts == ["False"]
 
 
 def test_session_manager_gpu_session_omits_cpu_ep_when_fallback_disabled(tmp_path, monkeypatch):
