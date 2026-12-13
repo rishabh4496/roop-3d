@@ -53,8 +53,8 @@ class _Track:
         self.thumbnails: list[dict] = []
         self.scenes: set[int] = set()
 
-    def add_segment(self, frame: int, timestamp: float) -> None:
-        if self.segments and frame == self.segments[-1][1] + 1:
+    def add_segment(self, frame: int, timestamp: float, *, max_gap: int = 1) -> None:
+        if self.segments and frame <= self.segments[-1][1] + max_gap:
             self.segments[-1][1], self.segments[-1][3] = frame, timestamp
         elif len(self.segments) >= MAX_SEGMENTS:
             self.segments[-1][1], self.segments[-1][3] = frame, timestamp   # bounded: fold into the final range
@@ -65,8 +65,10 @@ class _Track:
 class IdentityReportCollector:
     """Fed once per decoded frame with the tracker output; produces the sidecar document."""
 
-    def __init__(self, policy: TrackPolicy, *, detection_threshold: float, max_tracks: int = 64):
+    def __init__(self, policy: TrackPolicy, *, detection_threshold: float, max_tracks: int = 64,
+                 segment_gap: int = 1):
         self.policy, self.detection_threshold, self.max_tracks = policy, detection_threshold, max_tracks
+        self.segment_gap = max(1, int(segment_gap))
         self.tracks: dict[int, _Track] = {}
         self.overflow = False
 
@@ -83,7 +85,7 @@ class IdentityReportCollector:
             record.visible += 1
             record.states[face.state] += 1
             record.scenes.add(face.scene_id)
-            record.add_segment(frame_index, timestamp)
+            record.add_segment(frame_index, timestamp, max_gap=self.segment_gap)
             record.confidence_sum += face.confidence
             record.confidence_min = min(record.confidence_min, face.confidence)
             if face.swap_allowed:

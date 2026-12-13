@@ -5,7 +5,7 @@ import { useLiveSwapPreview } from '@v1/livePreview';
 import { useScrubFrame } from '@v1/frameScrub';
 import { PIPELINE_NODES, PIPELINE_ALT_NODES, stageLatency, formatMs } from '@v1/components/workstation/pipeline';
 import { useModelCatalog } from '@v1/stores/modelCatalog';
-import { useStudio, fpsOf, framesOf, mediaURL, trackIndex } from '../engine/studio';
+import { useStudio, fpsOf, framesOf, mediaURL, trackIndex, readinessOf } from '../engine/studio';
 import { previewPayloadOf } from '../engine/preview';
 import { useRun } from '../engine/run';
 import { Meteors } from '../fx/effects';
@@ -50,7 +50,7 @@ function ZoomText({ view }) {
 
 export default function Viewport({ scrubbing }) {
   const target = useStudio((s) => s.target);
-  return target ? <Loaded scrubbing={scrubbing} target={target} /> : <EmptyViewport />;
+  return target ? <Loaded key={target.path} scrubbing={scrubbing} target={target} /> : <EmptyViewport />;
 }
 
 function EmptyViewport() {
@@ -103,6 +103,7 @@ function Loaded({ scrubbing, target }) {
   const [phase, setPhase] = useState(false);
   const [fs, setFs] = useState(false);
   const [faceMenu, setFaceMenu] = useState(null);
+  const [currentFace, setCurrentFace] = useState(false);
   const pannable = useViewSel(view, (v) => v.info.pannable);
   useEffect(() => () => view.dispose(), [view]);
   useEffect(() => { if (nat.w) view.setNat(nat.w, nat.h); }, [view, nat]);
@@ -114,16 +115,17 @@ function Loaded({ scrubbing, target }) {
   const settled = !scrubbing && !s.playing && !processing && s.liveSwap;
   const stageNode = s.previewMode === 'stages' ? nodeOf(s.soloNode || 'final') : null;
   const solo = stageNode && stageNode.buffer !== 'final' ? stageNode.buffer : null;
-  const payload = useMemo(() => (settled && s.previewMode !== 'original' ? previewPayloadOf(studioState, { solo, models: catalog.models }) : null),
+  const payload = useMemo(() => (settled && s.previewMode !== 'original' ? previewPayloadOf(studioState, { solo, models: catalog.models, currentFace }) : null),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [settled, s.previewMode, solo, s.frame, studioState.parameters, studioState.assignments, studioState.trackModes, studioState.inspection, studioState.engineId, studioState.swapperId,
-      studioState.detectorId, studioState.identitySourceB, studioState.selectedSource, studioState.maskBase64, studioState.exportOptions, studioState.config, catalog.models, s.revision]);
+      studioState.detectorId, studioState.identitySourceB, studioState.selectedSource, studioState.singleFaceIndex, studioState.maskBase64, studioState.exportOptions, studioState.config,
+      studioState.target, studioState.facesets, catalog.models, currentFace, s.revision]);
   const preview = useLiveSwapPreview(payload);
   const matteNeeded = settled && s.previewMode === 'quad';
   const mattePayload = useMemo(() => (matteNeeded && payload ? { ...payload, solo_node: 'matte' } : null), [matteNeeded, payload]);
   const matte = useLiveSwapPreview(mattePayload, 260);
-  const swapReady = !!preview.url && Math.abs((preview.meta?.frame_index ?? -9) - s.frame) <= 1;
-  const swapSrc = preview.url;
+  const swapReady = preview.status === 'ready' && !preview.stale && !!preview.url && Math.abs((preview.meta?.frame_index ?? -9) - s.frame) <= 1;
+  const swapSrc = swapReady ? preview.url : null;
 
   const rawSrc = raw.source;
   const showVideo = s.playing;
@@ -132,7 +134,6 @@ function Loaded({ scrubbing, target }) {
   const quad = s.previewMode === 'quad' && !original;
   const showOrig = s.previewMode === 'swap' && !original && (peek || (flicker && phase));
   const mainSrc = original ? rawSrc : swapSrc;
-  const stale = !!swapSrc && (preview.status === 'loading' || preview.stale) && !original;
 
   // ── playback: the original video streams, the playhead follows it ─────────
   useEffect(() => {
@@ -275,7 +276,7 @@ function Loaded({ scrubbing, target }) {
         <span className="viewport-corner tl" /><span className="viewport-corner tr" />
         <span className="viewport-corner bl" /><span className="viewport-corner br" />
 
-        <Stage view={view} nat={nat} main className={`${quad ? 'pv-hide' : ''} ${stale ? 'pv-stale' : ''}`} style={wipeStyle} {...wipeAttrs}>
+        <Stage view={view} nat={nat} main className={quad ? 'pv-hide' : ''} style={wipeStyle} {...wipeAttrs}>
           <video ref={videoRef} src={mediaURL(target.path)} muted={false} playsInline preload="auto" className={`${FILL} ${showVideo ? '' : 'invisible'}`} data-testid="pv-video" />
           {!showVideo && (compare ? (
             <>
@@ -349,7 +350,6 @@ function Loaded({ scrubbing, target }) {
         )}
 
         {preview.status === 'loading' && <div className="scanline" aria-hidden="true" />}
-        {stale && <div className="pv-skel" aria-hidden="true" />}
         {!rawSrc && raw.error && original && (
           <div className="pv-state" role="alert" data-testid="pv-frame-error">
             <TriangleAlert size={18} className="text-[var(--warn)]" />
@@ -371,9 +371,14 @@ function Loaded({ scrubbing, target }) {
                 <Layers size={14} /><span>Add as a view of {studioState.facesets.find((f) => f.faceset_id === studioState.selectedSource)?.name || 'the selected FaceSet'}</span>
               </button>
             )}
-            {faceMenu.face.trackId && studioState.selectedSource && (
+            {faceMenu.face.trackId && studioState.selectedSource && s.inspection && (
               <button type="button" role="menuitem" className="pv-item" onClick={() => { setFaceMenu(null); useStudio.getState().assign(faceMenu.face.trackId, studioState.selectedSource); }}>
                 <Zap size={14} /><span>Swap this person with the selected source</span>
+              </button>
+            )}
+            {(!s.inspection || currentFace) && studioState.selectedSource && (
+              <button type="button" role="menuitem" className="pv-item" onClick={() => { setFaceMenu(null); useStudio.getState().setSingleFaceIndex(faceMenu.face.faceIndex); }}>
+                <Zap size={14} /><span>Preview swap on this face</span>
               </button>
             )}
           </div>
@@ -400,13 +405,23 @@ function Loaded({ scrubbing, target }) {
             : !s.liveSwap && s.previewMode !== 'original' ? <button type="button" className="chip !h-6" onClick={() => useStudio.getState().setLiveSwap(true)}><Power size={11} /> Live swap is off — turn on</button>
             : preview.status === 'error' && payload ? (
               <><span className="text-[var(--danger)]">{preview.error}</span>
-                <button type="button" className="chip !h-6" onClick={preview.retry} data-testid="pv-retry"><RefreshCw size={11} /> Retry</button></>
+                <button type="button" className="chip !h-6" onClick={preview.retry} data-testid="pv-retry"><RefreshCw size={11} /> Retry</button>
+                {!s.inspection && studioState.selectedSource && faces.length > 1 && (
+                  <button type="button" className="chip !h-6" onClick={() => {
+                    const largest = faces.reduce((a, b) => ((b.box[2] - b.box[0]) * (b.box[3] - b.box[1]) > (a.box[2] - a.box[0]) * (a.box[3] - a.box[1]) ? b : a), faces[0]);
+                    useStudio.getState().setSingleFaceIndex(largest.faceIndex);
+                  }}>Swap largest face</button>
+                )}
+                {!currentFace && s.inspection && studioState.selectedSource &&
+                  <button type="button" className="chip !h-6" onClick={() => setCurrentFace(true)}>Preview current face</button>}</>
             )
             : preview.status === 'busy' ? <span className="text-[var(--warn)]">engine busy ({String(preview.stage || '').toLowerCase().replaceAll('_', ' ')}) · retrying</span>
             : preview.status === 'loading' ? <span className="text-[var(--accent-2)]">rendering the 3D swap…</span>
             : why ? <span className="text-[var(--warn)]">{why}</span>
-            : faceCount ? <span><Users size={12} className="mr-1 inline" />{faceCount} face{faceCount > 1 ? 's' : ''}{stageNode ? ` · ${stageNode.short}` : ''}</span>
+            : swapReady && faceCount ? <span><Users size={12} className="mr-1 inline" />{payload?.single_face_source ? 'Current-frame swap' : `${faceCount} face${faceCount > 1 ? 's' : ''}`}{stageNode ? ` · ${stageNode.short}` : ''}</span>
             : swapReady ? <span className="text-[var(--fg-dim)]">no face on this frame</span> : null}
+          {currentFace && s.inspection && s.previewMode !== 'original' &&
+            <button type="button" className="chip !h-6" onClick={() => setCurrentFace(false)}>Use mapped tracks</button>}
           {unsupported.length > 0 && !original && <span className="text-[var(--warn)]" title={unsupported.join(', ')}> · {unsupported.length} inert</span>}
         </div>
 
@@ -420,10 +435,8 @@ function Loaded({ scrubbing, target }) {
 
 function previewBlocker(st, { scrubbing, processing, playing, live }) {
   if (scrubbing || processing || playing || !live) return '';
-  if (!st.facesets.length) return 'add a source face to see the swap';
-  if (!st.inspection) return 'scan the target for people to see the swap';
-  if (!st.inspection.tracks.length) return 'no faces were found in this target';
-  return 'assign a source to a person to see the swap';
+  if (!st.inspection) return 'Choose a source in Cast to preview the swap.';
+  return readinessOf(st);
 }
 
 /** Stages mode: which pipeline buffer is soloed, with each stage's measured time. */

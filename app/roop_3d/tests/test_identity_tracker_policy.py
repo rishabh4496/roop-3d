@@ -276,3 +276,36 @@ def test_process_updates_flow_frames_and_cut_resets_them():
     assert tracker._flow_frames is not None
     tracker._update_flow_frames(image, True)
     assert tracker._flow_frames is None
+
+
+def test_profile_turn_anchors_link_steep_profile_back_to_same_person():
+    tracker = make()
+    frontal = basis(0)
+    turned_40 = blend(frontal, basis(1), 0.45)
+    profile_90 = unit(0.25 * frontal + 0.70 * turned_40 + 0.67 * basis(2))
+    assert float(frontal @ profile_90) < tracker.policy.continuity_cosine + 0.35
+
+    def angled(vec, yaw):
+        box = np.array((40.0, 20.0, 120.0, 120.0), np.float32)
+        size = 80.0
+        return FaceObservation(box, (box[:2] + LAYOUT * size).astype(np.float32), np.zeros((106, 2), np.float32),
+                               unit(vec), (yaw, 0.0, 0.0))
+
+    r0 = tracker.assign([angled(frontal, 0.0)])
+    r1 = tracker.assign([angled(turned_40, 42.0)])
+    tracker.assign([])
+    tracker.assign([])
+    tracker.assign([])
+    tracker.assign([])  # trigger REACQUIRING state
+    r_prof = tracker.assign([angled(profile_90, 82.0)])
+    assert r0[0].track_id == 0
+    assert r1[0].track_id == 0
+    assert r_prof[0].track_id == 0
+
+
+def test_seed_tracks_populates_tracked_memory_and_matches_later_frame():
+    tracker = make()
+    tracker.seed_tracks([(7, basis(3), [blend(basis(3), basis(4), 0.7)])])
+    res = tracker.assign([face(blend(basis(3), basis(4), 0.8), 60.0)])
+    assert res[0].track_id == 7
+    assert res[0].swap_allowed is True

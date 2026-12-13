@@ -19,7 +19,6 @@ export const DEFAULT_EXPORT = { baked_video: true, passes: [], finishing: { cube
 // alone left the target identity almost untouched (mean face delta 3.3 vs 7.5 for retarget), so it is opt-in here.
 export const DEFAULT_PARAMS = { ...DEFAULT_PARAMETERS, pose_mode: 'retarget' };
 const RECENT_KEY = 'roop3d.v2.recentTargets';
-const SESSION_KEY = 'roop3d.v2.session';
 const HISTORY_LIMIT = 200;
 
 const readJSON = (key, fallback) => { try { const v = JSON.parse(localStorage.getItem(key) || 'null'); return v ?? fallback; } catch { return fallback; } };
@@ -66,20 +65,22 @@ export function readinessOf(s) {
   return '';
 }
 
+export function modelSelectionOf(s) {
+  const config = s.config || {};
+  const swapper = s.swapperId ?? (typeof config.swapper_model_id === 'string' ? config.swapper_model_id : undefined);
+  const det = s.detectorId ?? config.detector_model_id;
+  const detector = det === 'scrfd' || det === 'retinaface' || det === 'yoloface' ? det : undefined;
+  return { engine_id: s.engineId, swapper_model_id: swapper, detector_model_id: detector };
+}
+
 /** The JobRequest body (jobs/schema.py JobRequest). Throws with the readiness reason when it cannot be built. */
 export function requestOf(s) {
   const why = readinessOf(s);
   if (why) throw new Error(why);
   const mappings = mappingsOf(s);
-  const config = s.config || {};
-  const swapper = s.swapperId ?? (typeof config.swapper_model_id === 'string' ? config.swapper_model_id : undefined);
-  const det = s.detectorId ?? config.detector_model_id;
-  const detector = det === 'scrfd' || det === 'retinaface' || det === 'yoloface' ? det : undefined;
   const blendA = s.selectedSource && mappings.some((m) => m.faceset_id === s.selectedSource) ? s.selectedSource : mappings[0].faceset_id;
   return {
-    engine_id: s.engineId,
-    swapper_model_id: swapper,
-    detector_model_id: detector,
+    ...modelSelectionOf(s),
     identity_lock_id: undefined,
     identity_blend: s.identitySourceB ? { method: 'slerp', source_face_ids: [blendA, s.identitySourceB], weights: [1, 0] } : undefined,
     target_path: s.target.path,
@@ -98,9 +99,20 @@ export function requestOf(s) {
 }
 export const safeRequest = (s) => { try { return requestOf(s); } catch { return null; } };
 
+function freshProject() {
+  return {
+    target: null, frame: 0, playing: false, inspection: null, trackModes: {}, assignments: {},
+    selectedTrack: '', selectedSource: '', identitySourceB: '', singleFaceIndex: null, engineId: 'reference_onnx',
+    swapperId: null, detectorId: null, parameters: { ...DEFAULT_PARAMS }, exportOptions: DEFAULT_EXPORT,
+    trimStart: 0, trimEnd: null, maskBase64: null, past: [], future: [], previewMode: 'swap',
+    soloNode: null, liveSwap: true, previewRevision: 0, project: null, projectName: 'Untitled project',
+  };
+}
+
 let uploadAbort = null;
 let lastMerge = { key: '', at: 0 };
 let queueKey = { fingerprint: '', key: '' };
+let targetGeneration = 0;
 
 export const useStudio = create((set, get) => {
   /** Run an action with a busy label; errors become a toast. Returns the action's value (or undefined). */
@@ -111,12 +123,6 @@ export const useStudio = create((set, get) => {
       if (error?.name !== 'AbortError') { notify(error.message || String(error), 'error'); termLog(`${label}: ${error.message}`, 'error', 'engine'); }
       return undefined;
     } finally { set({ busy: '' }); }
-  };
-
-  const persistSession = () => {
-    const s = get();
-    writeJSON(SESSION_KEY, { target: s.target?.path || '', selectedSource: s.selectedSource, engineId: s.engineId, swapperId: s.swapperId, detectorId: s.detectorId,
-      parameters: s.parameters, exportOptions: s.exportOptions, trimStart: s.trimStart, trimEnd: s.trimEnd, identitySourceB: s.identitySourceB });
   };
 
   return {
@@ -132,34 +138,8 @@ export const useStudio = create((set, get) => {
     engines: [],
     exportProfiles: [],
 
-    target: null,
+    ...freshProject(),
     recentTargets: readJSON(RECENT_KEY, []),
-    frame: 0,
-    playing: false,
-    inspection: null,
-    trackModes: {},
-    assignments: {},
-    selectedTrack: '',
-    selectedSource: '',
-    identitySourceB: '',
-
-    engineId: 'reference_onnx',
-    swapperId: null,
-    detectorId: null,
-    parameters: { ...DEFAULT_PARAMS },
-    exportOptions: DEFAULT_EXPORT,
-    trimStart: 0,
-    trimEnd: null,
-    maskBase64: null,
-    past: [],
-    future: [],
-
-    previewMode: 'swap',
-    soloNode: null,
-    liveSwap: true,
-    previewRevision: 0,
-    project: null,
-    projectName: 'Untitled project',
 
     // ── boot ────────────────────────────────────────────────────────────────
     async boot() {
@@ -182,17 +162,6 @@ export const useStudio = create((set, get) => {
       void refreshCatalog();
       useRun.getState().start();
       termLog(`engine online · ${caps.models?.length ?? 0} models registered`, 'ok', 'engine');
-      // Pick up where the last session left off (settings + the target, if it still exists).
-      const saved = readJSON(SESSION_KEY, null);
-      if (saved && !get().target) {
-        set({
-          engineId: saved.engineId || 'reference_onnx', swapperId: saved.swapperId ?? null, detectorId: saved.detectorId ?? null,
-          parameters: { ...DEFAULT_PARAMS, ...saved.parameters }, exportOptions: saved.exportOptions || DEFAULT_EXPORT,
-          selectedSource: facesets.some((f) => f.faceset_id === saved.selectedSource) ? saved.selectedSource : (facesets[0]?.faceset_id || ''),
-          identitySourceB: facesets.some((f) => f.faceset_id === saved.identitySourceB) ? saved.identitySourceB : '',
-        });
-        if (saved.target) await get().loadTarget(saved.target).catch(() => undefined);
-      } else if (!get().selectedSource && facesets[0]) set({ selectedSource: facesets[0].faceset_id });
     },
 
     async refresh() {
@@ -201,7 +170,7 @@ export const useStudio = create((set, get) => {
     },
     async refreshFacesets() {
       const facesets = await api('/facesets');
-      set((s) => ({ facesets, facesetRevision: s.facesetRevision + 1, selectedSource: facesets.some((f) => f.faceset_id === s.selectedSource) ? s.selectedSource : (facesets[0]?.faceset_id || '') }));
+      set((s) => ({ facesets, facesetRevision: s.facesetRevision + 1, selectedSource: facesets.some((f) => f.faceset_id === s.selectedSource) ? s.selectedSource : '' }));
       return facesets;
     },
     async refreshProjects() {
@@ -210,16 +179,17 @@ export const useStudio = create((set, get) => {
 
     // ── media ───────────────────────────────────────────────────────────────
     async loadTarget(path) {
+      const generation = ++targetGeneration;
       const [probe, frames, info] = await Promise.all([
         post('/media/probe', { path }),
         api(`/media/keyframes?${new URLSearchParams({ path })}`).catch(() => ({ timestamps: [] })),
         fetchMediaInfo(path).catch(() => null),
       ]);
+      if (generation !== targetGeneration) return null;
       const target = { path, name: baseName(path), probe, info, keyframes: frames.timestamps || [] };
       const recent = [{ path, name: target.name, at: Date.now() }, ...get().recentTargets.filter((r) => r.path !== path)].slice(0, 12);
       writeJSON(RECENT_KEY, recent);
-      set({ target, recentTargets: recent, frame: 0, playing: false, inspection: null, trackModes: {}, assignments: {}, selectedTrack: '', trimStart: 0, trimEnd: null, maskBase64: null, project: null, previewMode: 'swap', soloNode: null });
-      persistSession();
+      set({ target, recentTargets: recent, frame: 0, playing: false, inspection: null, trackModes: {}, assignments: {}, selectedTrack: '', singleFaceIndex: null, trimStart: 0, trimEnd: null, maskBase64: null, project: null, projectName: 'Untitled project', previewMode: 'swap', soloNode: null });
       termLog(`target ${target.name} · ${probe.width}×${probe.height} · ${framesOf(target)} frames`, 'info', 'media');
       return target;
     },
@@ -246,7 +216,8 @@ export const useStudio = create((set, get) => {
           else if (result.kind === 'faceset') facesetId = result.faceset_id || '';
         }
         set({ uploadProgress: 1 });
-        if (video && as !== 'source') await get().loadTarget(video);
+        if (controller.signal.aborted) return;
+        if (video && as !== 'source' && !await get().loadTarget(video)) return;
         if (images.length) {
           set({ busy: `Building a 3D FaceSet from ${images.length} image${images.length > 1 ? 's' : ''}` });
           const built = await post('/faceset/reconstruct-3d', { source_image_paths: images }, { signal: controller.signal });
@@ -254,8 +225,8 @@ export const useStudio = create((set, get) => {
         }
         if (facesetId) {
           await get().refreshFacesets();
-          set({ selectedSource: facesetId });
-          get().autoAssign(facesetId);
+          if (controller.signal.aborted) return;
+          get().selectSource(facesetId);
           notify('Source added to the cast');
         } else if (video) notify('Target loaded. Scan it for faces next.');
       });
@@ -269,8 +240,9 @@ export const useStudio = create((set, get) => {
       if (!s.target) return;
       await run('Scanning the target for faces', async () => {
         const result = await post('/media/inspect-faces', { path: s.target.path, identity_lock: true, full_video: true, time_budget_seconds: 900 });
+        if (get().target !== s.target) return;
         const modes = Object.fromEntries(result.tracks.map((t) => [t.track_id, 'swap']));
-        set({ inspection: result, trackModes: modes, assignments: {}, selectedTrack: result.tracks[0]?.track_id || '' });
+        set({ inspection: result, trackModes: modes, assignments: {}, selectedTrack: result.tracks[0]?.track_id || '', singleFaceIndex: null });
         if (get().selectedSource) get().autoAssign(get().selectedSource);
         termLog(`inspection ${result.inspection_id.slice(0, 8)} · ${result.tracks.length} people${result.truncated ? ' (truncated)' : ''}`, 'info', 'faces');
         if (!result.tracks.length) notify('No faces were found. Try a clearer clip.', 'warn');
@@ -278,14 +250,27 @@ export const useStudio = create((set, get) => {
         for (const w of result.warnings || []) termLog(w, 'warn', 'faces');
       });
     },
-    /** With exactly one person and nothing mapped yet, map that person to `facesetId`. */
+    /** Map the sole person — or the clear dominant foreground person — to `facesetId` when nothing is mapped yet. */
     autoAssign(facesetId) {
       const s = get();
       const tracks = s.inspection?.tracks || [];
       if (!facesetId || !tracks.length || Object.keys(s.assignments).length) return;
-      const pick = s.selectedTrack || tracks[0].track_id;
-      set({ assignments: { [pick]: facesetId } });
+      if (tracks.length === 1) {
+        get().assign(tracks[0].track_id, facesetId);
+        return;
+      }
+      const areaOf = (t) => {
+        const b = t.bounding_box;
+        return b ? Math.max(0, b.x2 - b.x1) * Math.max(0, b.y2 - b.y1) : 0;
+      };
+      const ranked = [...tracks].sort((a, b) => (b.sampled_detections || 0) - (a.sampled_detections || 0) || areaOf(b) - areaOf(a));
+      const top = ranked[0];
+      const runnerUp = ranked[1];
+      if ((top.sampled_detections || 0) >= Math.max(5, (runnerUp.sampled_detections || 1) * 4) && areaOf(top) >= areaOf(runnerUp) * 3) {
+        get().assign(top.track_id, facesetId);
+      }
     },
+    setSingleFaceIndex(index) { set({ singleFaceIndex: index == null ? null : Math.max(0, Math.round(index)) }); },
     assign(trackId, facesetId) {
       const assignments = { ...get().assignments };
       if (facesetId) assignments[trackId] = facesetId; else delete assignments[trackId];
@@ -303,8 +288,11 @@ export const useStudio = create((set, get) => {
       set({ selectedTrack: trackId, ...(s.assignments[trackId] ? { selectedSource: s.assignments[trackId] } : {}) });
       if (seek && track && s.target) get().setFrame(Math.round(track.first_timestamp_seconds * fpsOf(s.target)));
     },
-    selectSource(id) { set({ selectedSource: id }); persistSession(); },
-    setIdentitySourceB(id) { set({ identitySourceB: id || '' }); persistSession(); },
+    selectSource(id) {
+      set((s) => ({ selectedSource: id, identitySourceB: s.identitySourceB === id ? '' : s.identitySourceB }));
+      get().autoAssign(id);
+    },
+    setIdentitySourceB(id) { set({ identitySourceB: id || '' }); },
 
     /** "Use face from frame": crop face `faceIndex` (left-to-right) of the current frame into a source. */
     async faceFromFrame(faceIndex, destination = 'source_gallery') {
@@ -315,7 +303,7 @@ export const useStudio = create((set, get) => {
           ...(destination === 'active_faceset' && s.selectedSource ? { faceset_id: s.selectedSource } : {}) });
         await get().refreshFacesets();
         const id = result.active_source?.faceset_id || result.faceset?.faceset_id;
-        if (id) set({ selectedSource: id });
+        if (id && get().target === s.target) get().selectSource(id);
         notify(destination === 'active_faceset' ? `Added a ${result.inserted?.pose_cell || ''} view to ${result.faceset?.name || 'the FaceSet'}` : 'Face added to the cast');
       });
     },
@@ -324,7 +312,7 @@ export const useStudio = create((set, get) => {
     setFrame(frame) {
       const total = framesOf(get().target);
       const f = Math.max(0, Math.min(total - 1, Math.round(Number(frame) || 0)));
-      if (f !== get().frame) set({ frame: f });
+      if (f !== get().frame) set({ frame: f, singleFaceIndex: null });
     },
     step(delta) { get().setFrame(get().frame + delta); },
     setPlaying(playing) { set({ playing: !!playing }); },
@@ -340,7 +328,6 @@ export const useStudio = create((set, get) => {
       const merge = mergeKey && lastMerge.key === mergeKey && now - lastMerge.at < 900;
       lastMerge = { key: mergeKey, at: now };
       set((s) => ({ parameters: next, past: merge ? s.past : [...s.past, before].slice(-HISTORY_LIMIT), future: [] }));
-      persistSession();
     },
     resetParams(keys) {
       if (!keys) { get().setParams(Object.fromEntries(Object.keys({ ...get().parameters, ...DEFAULT_PARAMS }).map((k) => [k, DEFAULT_PARAMS[k]]))); return; }
@@ -362,16 +349,16 @@ export const useStudio = create((set, get) => {
       lastMerge = { key: '', at: 0 };
       set({ parameters: future[0], future: future.slice(1), past: [...past, parameters] });
     },
-    setExport(patch) { set({ exportOptions: { ...get().exportOptions, ...patch } }); persistSession(); },
+    setExport(patch) { set({ exportOptions: { ...get().exportOptions, ...patch } }); },
     setTrim(start, end) {
       const total = (framesOf(get().target) / fpsOf(get().target)) || 86400;
       const s = Math.max(0, Math.min(Number(start) || 0, total - 0.01));
       const e = end == null ? null : Math.max(s + 0.01, Math.min(Number(end), total));
-      set({ trimStart: s, trimEnd: e }); persistSession();
+      set({ trimStart: s, trimEnd: e });
     },
-    setEngine(engineId) { set({ engineId }); persistSession(); },
-    setSwapper(id) { set({ swapperId: id || null }); persistSession(); },
-    setDetector(id) { set({ detectorId: id || null }); persistSession(); },
+    setEngine(engineId) { set({ engineId }); },
+    setSwapper(id) { set({ swapperId: id || null }); },
+    setDetector(id) { set({ detectorId: id || null }); },
     setMask(maskBase64) { set({ maskBase64: maskBase64 || null }); },
 
     // ── preview ─────────────────────────────────────────────────────────────
@@ -393,7 +380,7 @@ export const useStudio = create((set, get) => {
       const saved = s.project && !copy
         ? await api(`/projects/${s.project.project_id}`, { method: 'PUT', body: JSON.stringify(draft) })
         : await post('/projects', draft);
-      set({ project: saved });
+      if (get().target === s.target) set({ project: saved });
       void get().refreshProjects();
       return saved;
     },
@@ -423,13 +410,18 @@ export const useStudio = create((set, get) => {
     setProjectName(name) { set({ projectName: name }); },
     async openProject(id) {
       await run('Opening the project', async () => {
+        const generation = ++targetGeneration;
         const saved = await api(`/projects/${id}`);
+        if (generation !== targetGeneration) return;
         const caps = get().caps;
         const config = get().config || {};
         const changed = Object.fromEntries(Object.entries(saved.effective_settings || {}).filter(([k, v]) => JSON.stringify(config[k]) !== JSON.stringify(v) && !caps?.workstation.read_only_parameters[k]));
         if (Object.keys(changed).length) set({ config: await api('/config', { method: 'PUT', body: JSON.stringify({ ...config, ...changed }) }) });
-        await get().loadTarget(saved.request.target_path);
+        if (generation !== targetGeneration) return;
+        const target = await get().loadTarget(saved.request.target_path);
+        if (!target) return;
         const inspection = await api(`/media/inspections/${saved.request.inspection_id}?${new URLSearchParams({ path: saved.request.target_path })}`);
+        if (get().target !== target) return;
         const assignments = Object.fromEntries(saved.request.face_mappings.map((m) => [m.track_id, m.faceset_id]));
         const fps = fpsOf(get().target);
         set({
@@ -449,12 +441,16 @@ export const useStudio = create((set, get) => {
           frame: Math.round((saved.preview?.timestamp || 0) * fps),
           past: [], future: [],
         });
-        persistSession();
         window.location.hash = '#/studio';
         notify(`Opened ${saved.name}: input and model hashes verified`);
       });
     },
-    newProject() { set({ project: null, projectName: 'Untitled project' }); },
+    newProject() {
+      targetGeneration++;
+      uploadAbort?.abort();
+      lastMerge = { key: '', at: 0 };
+      set(freshProject());
+    },
     async importProject(file) {
       if (!file) return;
       await run('Importing the project', async () => {
@@ -467,8 +463,10 @@ export const useStudio = create((set, get) => {
     /** Re-open a job's setup in the studio (target, people, sources, parameters). */
     async openJob(job) {
       await run('Opening the job', async () => {
-        if (get().target?.path !== job.request.target_path) await get().loadTarget(job.request.target_path);
+        const target = await get().loadTarget(job.request.target_path);
+        if (!target) return;
         const inspection = await api(`/media/inspections/${job.request.inspection_id}?${new URLSearchParams({ path: job.request.target_path })}`);
+        if (get().target !== target) return;
         const assignments = Object.fromEntries(job.request.face_mappings.map((m) => [m.track_id, m.faceset_id]));
         set({
           inspection, assignments,
@@ -480,6 +478,7 @@ export const useStudio = create((set, get) => {
           trimStart: job.request.trim_start_seconds ?? 0, trimEnd: job.request.trim_end_seconds ?? null,
           identitySourceB: job.request.identity_blend?.source_face_ids?.[1] || '',
           maskBase64: job.request.mask_base64 ?? null,
+          past: [], future: [],
         });
         window.location.hash = '#/studio';
       });

@@ -156,14 +156,18 @@ class VideoReader:
         return image
 
     def frames(self, *, seek: Timestamp | None = None, keyframes_only: bool = False,
-               native: bool = False, convert_from: Fraction | None = None) -> Iterator[DecodedFrame]:
+               native: bool = False, convert_from: Fraction | None = None,
+               sample_step: int = 1) -> Iterator[DecodedFrame]:
         """Indices count emitted frames in this iterator; seek results use PTS as identity.
 
         ``native=True`` yields the decoded ``av.VideoFrame`` in its source pixel format (software decode,
         no RGB conversion, no rotation applied) for encoders that must not round-trip through 8-bit RGB.
         ``convert_from`` (seconds) skips the RGB conversion of earlier frames: they are still decoded and
         counted, so indices stay absolute, but carry ``image=None``. Use :func:`windowed_frames` to drop them.
+        ``sample_step`` (> 1) skips RGB conversion on non-sampled frames (``index % sample_step != 0``).
         """
+        if sample_step < 1:
+            raise ValueError("sample_step must be at least 1")
         last: Fraction | None = None
         index = 0
         rotation = None
@@ -226,7 +230,8 @@ class VideoReader:
                                 frame.color_primaries, frame.color_trc = ctx.color_primaries, ctx.color_trc
                             else:
                                 self._prepare_color(frame, stream)
-                            skipped = convert_from is not None and stamp.seconds < convert_from
+                            skipped = (convert_from is not None and stamp.seconds < convert_from) or (
+                                sample_step > 1 and index % sample_step != 0)
                             image = None if native or skipped else self._image(frame, rotation)
                             if image is not None and image.nbytes > self.max_frame_bytes:
                                 raise DomainError("FRAME_MEMORY_BUDGET", "Upright frame exceeds byte budget", 422)

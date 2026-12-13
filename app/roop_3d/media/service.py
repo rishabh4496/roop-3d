@@ -159,6 +159,40 @@ class MediaService:
             raise DomainError("PREVIEW_ENCODE_FAILED", "Preview JPEG could not be encoded", 422)
         return jpeg.tobytes()
 
+    def _inspect_tracker(self, request: InspectRequest, sample_step: int, policy: TrackPolicy | None):
+        """Build the inspection tracker, preferring the configured GPU accelerator on full-video scans."""
+        settings = self.settings()
+        max_missed = 30 if sample_step > 1 else 15
+        if request.full_video and settings.hardware_profile != "cpu" and settings.preferred_provider != "CPUExecutionProvider":
+            try:
+                from roop_3d.core.hardware import probe_hardware, resolve_accelerator, resolve_hardware_profile
+                from roop_3d.engine.runtime import RuntimeConfig, session_factory
+                hardware = probe_hardware(settings)
+                if hardware.gpus:
+                    hw_profile = resolve_hardware_profile(
+                        hardware.gpus[0].total_vram_mib, hardware.gpus[0].free_vram_mib, settings.hardware_profile)
+                    provider = resolve_accelerator(settings.preferred_provider, hardware.advertised_providers, True)
+                    if hw_profile != "cpu" and provider in ("TensorrtExecutionProvider", "CUDAExecutionProvider"):
+                        runtime = RuntimeConfig(
+                            provider=provider, hardware_profile=hw_profile,
+                            reserve_mib=settings.memory_safety_reserve_mb,
+                            precision_policy=settings.precision_policy,
+                            detector_model_id=settings.detector_model_id)
+                        factory = session_factory(self.detector.catalog, runtime)
+                        detector = Detector(
+                            self.detector.catalog, factory, model_id=lambda: self.settings().detector_model_id,
+                            provider=provider, precision=settings.precision_policy)
+                        tracker = FaceTracker(
+                            self.detector.catalog, max_missed=max_missed, threshold=request.detection_threshold,
+                            config=runtime, detector=detector, policy=policy)
+                        return tracker, detector
+            except Exception:
+                pass
+        tracker = FaceTracker(
+            self.detector.catalog, max_missed=max_missed, threshold=request.detection_threshold,
+            detector=self.detector, policy=policy)
+        return tracker, self.detector
+
     def inspect(self, request: InspectRequest) -> FaceInspection:
         path = self.path(request.path)
         _, digest = sha256_file(path)
@@ -169,21 +203,32 @@ class MediaService:
         detector_record = self.detector.catalog.detector()
         recognizer_record = self.detector.catalog.recognizer()
         policy = TrackPolicy() if request.identity_lock else None
-        tracker = FaceTracker(self.detector.catalog, threshold=request.detection_threshold, detector=self.detector,
-                              policy=policy)
-        collector = (IdentityReportCollector(policy, detection_threshold=request.detection_threshold)
-                     if policy is not None else None)
-        inspection_id = uuid.uuid4().hex
-        cuts: list[int] = []
+        sample_step = 1
         with self.open(request.path) as container:
             stream = container.streams.video[0]
             origin = (stream.start_time or 0) * Fraction(stream.time_base)
+            if request.full_video:
+                fps = float(stream.average_rate or stream.guessed_rate or 30)
+                total_frames = int(stream.frames or 0)
+                if total_frames <= 0 and stream.duration and stream.time_base:
+                    total_frames = int(round(float(stream.duration * Fraction(stream.time_base)) * fps))
+                if total_frames > 450:
+                    sample_step = max(1, min(max(1, int(round(fps / 3.0))), total_frames // 400))
+        tracker, scan_detector = self._inspect_tracker(request, sample_step, policy)
+        collector = (IdentityReportCollector(policy, detection_threshold=request.detection_threshold,
+                                             segment_gap=sample_step)
+                     if policy is not None else None)
+        inspection_id = uuid.uuid4().hex
+        cuts: list[int] = []
+        fast_scan = bool(request.full_video)
         try:
-            with closing(VideoReader(path).frames()) as frames:
+            with closing(VideoReader(path).frames(sample_step=sample_step)) as frames:
                 for index, frame in enumerate(frames):
                     decoded = index + 1
                     image = frame.image
-                    tracked = tracker.process(image)
+                    if image is None:
+                        continue
+                    tracked = tracker.process(image, include106=not fast_scan, include478=not fast_scan)
                     if tracker.scene_cut and len(cuts) < 64:
                         cuts.append(index)
                     at = max(0.0, float(frame.timestamp.seconds - origin))
@@ -198,7 +243,10 @@ class MediaService:
                                 complete = False
                                 break
                             x1, y1, x2, y2 = box.astype(int)
-                            crop = cv2.resize(image[y1:max(y1 + 1, y2), x1:max(x1 + 1, x2)], (128, 128))
+                            h, w = image.shape[:2]
+                            x1_c, y1_c = max(0, min(x1, w - 1)), max(0, min(y1, h - 1))
+                            x2_c, y2_c = max(x1_c + 1, min(x2, w)), max(y1_c + 1, min(y2, h))
+                            crop = cv2.resize(image[y1_c:y2_c, x1_c:x2_c], (128, 128))
                             success, jpg = cv2.imencode(".jpg", crop)
                             if not success:
                                 raise DomainError("PREVIEW_ENCODE_FAILED", "Face thumbnail could not be encoded", 422)
@@ -210,7 +258,7 @@ class MediaService:
                             item.update(last=index, last_at=at, count=item["count"] + 1)
                             item["pose_min"] = np.minimum(item["pose_min"], pose).tolist()
                             item["pose_max"] = np.maximum(item["pose_max"], pose).tolist()
-                    if frame.key_frame or index == 0:
+                    if sample_step > 1 or frame.key_frame or index == 0:
                         samples += 1
                     if (not complete or (not request.full_video and
                             (decoded >= request.max_decoded_frames or samples >= request.max_samples))
@@ -219,6 +267,8 @@ class MediaService:
                         break
         finally:
             tracker.release()
+            if scan_detector is not self.detector:
+                scan_detector.release_for_build()
         if sha256_file(path)[1] != digest:
             raise DomainError("MEDIA_CHANGED", "Video changed during inspection")
         identity_extra: dict = {}
@@ -283,9 +333,25 @@ class MediaService:
 
         image = self.frame(value, timestamp, None)
         retained, detector_record = self.detector.detect(image, threshold=threshold)
-        recognizer_record = self.detector.catalog.recognizer()
-
         from roop_3d.engine.detection.dense_landmarks import geometric_pose
+        from roop_3d.media.face_analysis import agrees_with_106, five_point_plausible
+        filtered = []
+        for box, points in retained:
+            ok, _ = five_point_plausible(box, points)
+            if not ok:
+                continue
+            bw, bh = float(box[2] - box[0]), float(box[3] - box[1])
+            border_or_small = bw < 56.0 or bh < 56.0 or box[0] <= 2.0 or box[1] <= 2.0 or box[2] >= width - 2.0 or box[3] >= height - 2.0
+            engine = getattr(self.analyzer, "engine", None)
+            if border_or_small and engine is not None and getattr(engine, "has_106", False):
+                kps106 = engine.landmarks106(image, box)
+                if kps106 is not None:
+                    agreed, _ = agrees_with_106(box, points, kps106)
+                    if not agreed:
+                        continue
+            filtered.append((box, points))
+        retained = filtered
+        recognizer_record = self.detector.catalog.recognizer()
 
         inspections_dir = safe_path(self.root, "roop_3d/.runtime/inspections")
         inspections_dir.mkdir(parents=True, exist_ok=True)

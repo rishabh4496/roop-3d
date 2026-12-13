@@ -1,5 +1,5 @@
 import { restorerAvailable } from '@v1/components/workstation/pipeline';
-import { fpsOf, safeRequest } from './studio';
+import { fpsOf, modelSelectionOf, safeRequest } from './studio';
 
 // The live swap preview body (POST /api/preview, server/live_preview.py LivePreviewPayload). It is the
 // JobRequest of the render, re-shaped the way React UI 1.0's buildLivePayload does it, minus the few
@@ -35,22 +35,26 @@ export function restorerReady(models, p, config) {
 }
 
 /** The preview body for the studio's current frame, or null when the setup is not previewable yet. */
-export function previewPayloadOf(s, { solo = null, frame = s.frame, models = [] } = {}) {
-  const request = safeRequest(s);
-  if (!request || !request.face_mappings.length) return null;
+export function previewPayloadOf(s, { solo = null, frame = s.frame, models = [], currentFace = false } = {}) {
+  const request = currentFace ? null : safeRequest(s);
+  const quickSource = (currentFace || !s.inspection) && s.facesets.some((f) => f.faceset_id === s.selectedSource) ? s.selectedSource : '';
+  if (!s.target || (!request && !quickSource)) return null;
   const p = s.parameters;
   const restorer = previewRestorer(p, s.config);
   const restoring = restorerAvailable(models, restorer) && p.restoration_blend > 0 && !(p.bypass || []).includes('restorer');
   const fps = fpsOf(s.target);
   const payload = {
-    engine_id: request.engine_id || 'reference_onnx',
-    swapper_model_id: request.swapper_model_id ?? undefined,
-    detector_model_id: request.detector_model_id ?? undefined,
-    target_path: request.target_path,
-    inspection_id: request.inspection_id,
-    // A timestamp takes the engine's seek path; frame_index replays tracking from frame 0 (capped at 1200 frames).
-    timestamp: Math.max(0, (Math.round(frame) - 0.25) / fps),
-    face_mappings: request.face_mappings,
+    ...modelSelectionOf(s),
+    target_path: s.target.path,
+    ...(quickSource ? {
+      single_face_source: quickSource,
+      ...(s.singleFaceIndex != null ? { single_face_index: s.singleFaceIndex } : {}),
+      frame_index: frame,
+    } : {
+      inspection_id: request.inspection_id,
+      timestamp: Math.max(0, (Math.round(frame) - 0.25) / fps),
+      face_mappings: request.face_mappings,
+    }),
     frontalization_weight: p.pose_mode === 'mesh_blend' ? p.pose_strength : undefined,
     pose_frontalization: p.pose_frontalization || undefined,
     tps_expression_weight: p.tps_expression_weight || undefined,
@@ -61,7 +65,9 @@ export function previewPayloadOf(s, { solo = null, frame = s.frame, models = [] 
     occlusion: { erosion_px: p.erosion_px ?? 0, feather_px: p.feather_px },
     mask_base64: s.maskBase64 || undefined,
     restorer: restoring ? restorer : 'off',
-    identity_blend: request.identity_blend ?? undefined,
+    identity_blend: request?.identity_blend ?? (quickSource && s.identitySourceB && s.identitySourceB !== quickSource
+      ? { method: 'slerp', source_face_ids: [quickSource, s.identitySourceB], weights: [1, 0] }
+      : undefined),
     identity_blend_t: p.identity_blend_t,
     fidelity_weight: p.fidelity_weight,
     restoration_blend: restoring ? p.restoration_blend : undefined,
@@ -84,8 +90,7 @@ export function previewPayloadOf(s, { solo = null, frame = s.frame, models = [] 
       relight: true, relight_strength: p.relight_strength, specular_sheen: p.specular_sheen, shadow_preservation: p.shadow_preservation,
       lighting_mode: p.lighting_mode, manual_light_yaw: p.manual_light_yaw, manual_light_pitch: p.manual_light_pitch, ambient_fill: p.ambient_fill,
     } : {}),
-    export: request.export ?? undefined,
+    export: s.exportOptions,
   };
-  void fps;
   return payload;
 }

@@ -51,7 +51,8 @@ export default function RunDeck() {
   const job = progress.job;
   const live = job && (ACTIVE.includes(job.state) || PAUSED.includes(job.state));
   const waiting = jobs.filter((j) => WAITING.includes(j.state)).length;
-  const lastDone = jobs.filter((j) => j.state === 'succeeded' || j.state === 'failed').sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)))[0];
+  const lastDone = project && jobs.filter((j) => j.project_id === project.project_id && (j.state === 'succeeded' || j.state === 'failed'))
+    .sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)))[0];
   const fps = target ? fpsOf(target) : 30;
   const total = target ? framesOf(target) : 0;
   const span = target ? Math.max(1, Math.round(((trimEnd ?? total / fps) - (trimStart || 0)) * fps)) : 0;
