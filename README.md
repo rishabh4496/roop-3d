@@ -23,7 +23,10 @@ for the real execution path, acceptance evidence, dependency gates and limitatio
 ## Open the app
 
 In Pinokio Home / Installed, choose **Roop 3D** (cube icon), then **Start Roop 3D**.
-The app's own sidebar changes to **Open Roop 3D** when health polling succeeds.
+The app's own sidebar changes to **Open Roop 3D 2.0** when health polling succeeds.
+That opens React UI 2.0 at `/v2/` (see `app/roop_3d_ui_v2/README.md`). The original
+workstation (UI 1.0) is still at `/` and is listed as **Open Roop 3D (UI 1.0)**.
+`start.js` builds both UIs.
 Use the app's Files / Ask AI workspace for subsequent stages: this checkout is
 `<PINOKIO_HOME>/api/roop-3d`, not the Roop Ultimate directory.
 

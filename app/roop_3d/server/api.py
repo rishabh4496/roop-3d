@@ -59,6 +59,12 @@ def mount_workstation(app, root: Path) -> None:
         root / "app/react-ui/dist",
         Path(__file__).resolve().parents[2] / "roop_3d_ui/dist",
     ]
+    # React UI 2.0 (app/roop_3d_ui_v2) is served beside 1.0 at /v2/. It routes in the URL hash, so the
+    # static files need no SPA fallback; it is mounted first so the 1.0 catch-all at / never shadows it.
+    v2_candidates = [root / "roop_3d_ui_v2/dist", root / "app/roop_3d_ui_v2/dist", Path(__file__).resolve().parents[2] / "roop_3d_ui_v2/dist"]
+    v2 = next((c for c in v2_candidates if c.is_dir() and (c / "index.html").is_file()), None)
+    if v2 is not None:
+        app.mount("/v2", WorkstationFiles(directory=str(v2), html=True), name="workstation_v2")
     ui = next((c for c in candidates if c.is_dir() and (c / "index.html").is_file()), None)
     if ui is not None:
         app.mount("/", WorkstationFiles(directory=str(ui), html=True), name="workstation")
